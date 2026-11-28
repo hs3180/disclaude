@@ -128,6 +128,11 @@ const ROUTES: Readonly<Record<string, Route>> = {
   sendMessage: { method: 'POST', path: '/api/send-message' },
   sendCard: { method: 'POST', path: '/api/send-card' },
   requestPrivateInput: { method: 'POST', path: '/api/private-workflows' },
+  // Issue #5549: standalone subtask entry. `agentTaskResult` may wait (up to an hour)
+  // for the native turn to settle, so its caller passes an explicit timeoutMs.
+  agentTaskStart: { method: 'POST', path: '/api/agent-tasks' },
+  agentTaskResult: { method: 'POST', path: '/api/agent-tasks/result' },
+  agentTaskStop: { method: 'POST', path: '/api/agent-tasks/stop' },
   uploadFile: { method: 'POST', path: '/api/upload-file', timeoutMs: DEFAULT_UPLOAD_TIMEOUT_MS },
   uploadImage: { method: 'POST', path: '/api/upload-image', timeoutMs: DEFAULT_UPLOAD_TIMEOUT_MS },
   sendInteractive: { method: 'POST', path: '/api/send-interactive' },
