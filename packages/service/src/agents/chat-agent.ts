@@ -37,6 +37,7 @@
 
 import { addCompletionReaction } from './completion-reaction.js';
 import { bindVerifiedInputContext } from './input-provenance.js';
+import { admitVerifiedTurn, releaseVerifiedTurn, type ActiveVerifiedTurn } from './verified-turn.js';
 import { compactNarrationPayloads } from './narration-compaction.js';
 import {
   BaseAgent,
@@ -272,8 +273,23 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
 
   // Start of the most recent turn, retained for activity diagnostics.
   private turnStartedAtMsPrivate = 0;
+  // Issue #5549: the verified human identity a chat is serving follows its
+  // native turn. A turn's input context is stashed when the input is queued
+  // and registered only when the iterator takes that input up
+  // (consumeTurnAnchor), so a message merely queued behind a running turn
+  // never replaces the running turn's identity; every path that ends the
+  // turn clears it, so a settled turn is never attributed a later CLI call.
+  private readonly verifiedTurnInputs = new Map<string, NonNullable<StreamingUserMessage['inputContext']>>();
+  private verifiedTurn?: ActiveVerifiedTurn;
+  private activeTurnMessageIdValue?: string;
   /** Message identity of the turn currently consumed by the persistent iterator. */
-  private activeTurnMessageId?: string;
+  private get activeTurnMessageId(): string | undefined { return this.activeTurnMessageIdValue; }
+  private set activeTurnMessageId(messageId: string | undefined) {
+    this.activeTurnMessageIdValue = messageId;
+    releaseVerifiedTurn(this.verifiedTurn);
+    this.verifiedTurn = messageId === undefined ? undefined : admitVerifiedTurn(this.verifiedTurnInputs.get(messageId));
+    if (messageId !== undefined) { this.verifiedTurnInputs.delete(messageId); }
+  }
   // Issue #5394: busy-queue notice context. The running turn's trigger line
   // is captured at its (non-queued) push; its latest decision narration is
   // refreshed as the turn streams. Both feed the one-line summary queued
@@ -1620,6 +1636,17 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
       // belongs to the original turn and must not consume the next anchor.
       this.lastTurnMessage = params;
       enqueueTurnAnchor();
+      // Issue #5549: this input starts a turn of its own — keep its verified
+      // identity until the iterator takes it up (a steer stays in the running turn).
+      if (userMessage.inputContext) {
+        this.verifiedTurnInputs.delete(messageId);
+        this.verifiedTurnInputs.set(messageId, userMessage.inputContext);
+        while (this.verifiedTurnInputs.size > MAX_TURN_COMPLETIONS) {
+          const oldest = this.verifiedTurnInputs.keys().next().value;
+          if (oldest === undefined) { break; }
+          this.verifiedTurnInputs.delete(oldest);
+        }
+      }
       const busyBeforePush = queuedBehindActiveTurn && this.isBusy;
       // Issue #5470 remaining item ① (T-039): mark inputs that waited behind
       // a running turn; the pickup notice at consumeTurnAnchor reads this.
