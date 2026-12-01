@@ -63,6 +63,9 @@ const COMMAND_HELP: Record<string, string> = {
   push: 'Push an instruction to a chat agent.\n--message <text> | --message-file <path|-> | stdin\nA real push can start work; dry-run never starts an agent.',
   send_interactive: INTERACTIVE_HELP,
   request_private_input: `Request private input for an agent-defined workflow.\n--actor <open-id> --source <message-id>\n--workflow <json> | --workflow-file <path|-> | workflow JSON on stdin\nWorkflow fields: title, description, command, args?, cwd?, env?, timeoutMs?.\nRequires service API authentication; never put the private input in this command.\n\n${PRIVATE_HELP}`,
+  agent_task_start: 'Start a standalone subtask under the current chat\'s active verified human turn (Issue #5549).\n--task <text> | --task-file <path|-> | task text on stdin\n--dir <relative-path> Working directory relative to the chat\'s Project; absolute or out-of-Project paths are rejected.\n--operation-id <key> Stable retry key; a repeated call with the same key does not start a second run.\nNo identity flag: actor, source and thread come from the service\'s own record of the turn.\nReturns {task:{id,state:"running"}} — acceptance, not completion; read agent_task_result.\nRequires service API authentication (503 when the service runs without --api-token).',
+  agent_task_result: 'Read a standalone subtask\'s state (Issue #5549).\n--id <task-id> Required; the id returned by agent_task_start.\n--wait <seconds> Optional; hold until the native turn settles or the wait elapses (service clamps to 3600).\nReturns {task:{id,state:"running"}} or {task:{id,state:"settled",outcome,truncated,text,error?}}. Running is never completion.',
+  agent_task_stop: 'Stop one standalone subtask (Issue #5549).\n--id <task-id> Required; the id returned by agent_task_start.\nReturns {task:{id,stopped}}; stopped:false means it had already settled. Other tasks keep running.',
 };
 
 export function getChannelCliCommandHelp(command: string): string | undefined {
@@ -87,6 +90,9 @@ Commands and inputs:
   push             Push an instruction to a chat agent: --message <text>, --message-file <path>, or stdin.
   send_interactive Send an interactive card with clickable buttons.
   request_private_input Request private input: --actor <open-id> --source <message-id> --workflow <json> | --workflow-file <path|-> | stdin.
+  agent_task_start Start a standalone subtask: --task <text> | --task-file <path|-> | stdin, --dir <relative-path>, --operation-id <key>. No identity flag.
+  agent_task_result Read a subtask: --id <task-id> [--wait <seconds>]. Running is not completion.
+  agent_task_stop  Stop one subtask: --id <task-id>.
   help             Show this help message.
 Run disclaude channel <command> --help for complete command inputs.
 
