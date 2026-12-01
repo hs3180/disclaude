@@ -69,6 +69,14 @@ for the current JSON input schemas and [README.md](./README.md) for setup.
    `stdout.nextCursor` returns incremental stdout; the wait loop holds no
    Project lock while sleeping, and a transient lock collision with an
    in-flight poll is a retriable error, not a run-state change.
+   To follow a run's progress rather than only its end, `wait-execution`
+   with the original `notebookId`/`runId` (`--timeout S`, `--poll-interval S`,
+   default 5s) polls status on that interval and prints one progress record
+   per poll on stderr (run state, `executionCount` once the kernel committed
+   it, stdout bytes since the previous poll); stdout carries the single final
+   status with `wait.state` completed/failed/cancelled or timeout
+   (`runPreserved:true`). It never re-submits the cell and never cancels the
+   run, and holds no Project lock while sleeping.
 4. Stop remote work with `stop` and its original `notebookId`/`runId`. Only
    `stopConfirmed: true` confirms cancellation. Chat `/stop` stops inference;
    remote executions remain independent. Do not claim the kernel stopped
