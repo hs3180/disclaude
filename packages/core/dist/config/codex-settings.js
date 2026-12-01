@@ -11,7 +11,7 @@ function nonEmpty(value) {
     const normalized = value?.trim();
     return normalized || undefined;
 }
-export function isCodexReasoningEffort(value) {
+export function isReasoningEffort(value) {
     return (typeof value === 'string' && CODEX_REASONING_EFFORTS.includes(value));
 }
 /** Resolve the bound default model and the explicit host override. */
@@ -31,7 +31,7 @@ export function resolveCodexModelSetting(sources) {
 /** Resolve explicit effort overrides while preserving Codex's per-model default when unset. */
 export function resolveCodexReasoningEffort(sources) {
     const environment = nonEmpty(sources.environment);
-    if (environment && isCodexReasoningEffort(environment)) {
+    if (environment && isReasoningEffort(environment)) {
         return { value: environment, source: 'environment' };
     }
     if (sources.configured) {

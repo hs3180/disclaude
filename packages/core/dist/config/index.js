@@ -21,6 +21,8 @@ import { setRuntimeContext, } from '../agents/types.js';
 export * from './types.js';
 export * from './loader.js';
 export * from './agent-runtime.js';
+export * from './runtime-profiles.js';
+export { isReasoningEffort } from './codex-settings.js';
 export * from './resolved-agents.js';
 export * from './channel-credentials.js';
 export * from './channel-declarations.js';

@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.32] - 2026-12-01
+
+### Added
+
+- Creation-time runtime declaration for agent groups (#4913; #5741). The
+  creator of a new agent group can declare the runtime its agent runs on with
+  an explicit `runtime` object of only `harness`, `model` and optional
+  `reasoningEffort`, passed to the `start-discussion` skill /
+  `scripts/create-discussion.mjs` when the group is created or to the first
+  `push_to_agent` (`--runtime '<json>'` on the channel CLI). `preset` and
+  `thinking` are rejected, not aliased; credentials and endpoints are never
+  accepted. The declaration is validated against the enabled agents — the
+  harness domain is shared with `/agent backend`, the model must be one that
+  harness serves with no fallback model applied, and reasoning effort is
+  accepted only for harnesses that support it (currently `codex`) — then
+  persisted as the chat's selection record before the first prompt is routed
+  and applied to every new session of the chat, so the first turn already runs
+  on the chosen runtime. `/agent current` reports the reasoning effort and
+  names the creation-time declaration as the source (`/agent use` replaces
+  it). Selection precedence is now: the session's own switches (`/agent use`,
+  `/agent backend`, `/agent model`) > the chat's creation-time runtime
+  declaration > the chat's saved `/agent use` choice > per-app default >
+  global default.
+- `POST /api/agent-runtime`, a validate-only endpoint (`{ chatId?, runtime }`
+  answered with `200 { ok, profile }` or `422 { ok: false, message }`) that
+  the skill calls before creating a group; `POST /api/push` accepts the
+  optional `runtime` field (422 when the declaration is rejected, 503 when
+  runtime profiles are not available on the node) and echoes the bound
+  `profile`; the `push_to_agent` channel-CLI command and the agent-facing
+  `push_to_agent` tool gain the `runtime` parameter, and the tool response
+  reports `Runtime bound: <backend> / <model>[/ reasoning effort <level>]`.
+
+### Changed
+
+- Rename the exported `@disclaude/core` type `CodexReasoningEffort` to
+  `ReasoningEffort` and export `isReasoningEffort` (#4913; #5741). SDK
+  consumers importing the old type name must update their imports; no
+  configuration key changes.
+
 ## [0.6.31] - 2026-11-27
 
 ### Changed

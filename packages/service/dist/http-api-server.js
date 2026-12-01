@@ -63,6 +63,8 @@ export class HttpApiServer {
     startTime = 0;
     instanceId;
     pushHandler;
+    /** Issue #4913: creation-time runtime profile validation/binding. */
+    runtimeProfileDeclarer;
     uploadFileHandler;
     /** Issue #5630: in-flight uploads keyed by idempotencyKey (same-key retries join one delivery). */
     uploadFileInFlight = new Map();
@@ -141,6 +143,17 @@ export class HttpApiServer {
      */
     setPushHandler(handler) {
         this.pushHandler = handler;
+    }
+    /**
+     * Set the runtime profile declarer (#4913): validates a creation-time
+     * declaration (explicit harness/model/reasoningEffort) against the
+     * configured enabled catalog and durably binds it to the chat. Used by
+     * POST /api/push before the first prompt is routed and by the validate-only
+     * POST /api/agent-runtime probe that group-creation scripts call BEFORE the
+     * group exists.
+     */
+    setRuntimeProfileDeclarer(declarer) {
+        this.runtimeProfileDeclarer = declarer;
     }
     /**
      * Set the handler for POST /api/upload-file (Issue #4279).
@@ -369,6 +382,7 @@ export class HttpApiServer {
         // event is filtered instead of looping back into the agent.
         this.addRoute('POST', '/api/self-sent/:messageId', this.handleSelfSent.bind(this));
         this.addRoute('POST', '/api/push', this.handlePush.bind(this));
+        this.addRoute('POST', '/api/agent-runtime', this.handleAgentRuntime.bind(this));
         // Issue #4031: SSE endpoint for topic group message notifications
         this.addRoute('GET', '/api/topic-stream', this.handleTopicStream.bind(this));
         // Issue #5603: read-only structured chat history for agents (CLI parity).
@@ -762,19 +776,77 @@ export class HttpApiServer {
             });
             return;
         }
-        const { chatId, message } = parsed;
+        const { chatId, message, runtime } = parsed;
         if (!chatId || !message) {
             this.sendJson(res, 400, { ok: false, message: 'chatId and message must be non-empty' });
             return;
         }
+        // Issue #4913: bind the declared runtime BEFORE routing the first prompt,
+        // so the chat's first turn already runs on the selected runtime. A failed
+        // resolution rejects the push — no prompt is delivered on a fallback.
+        let profile;
+        if (runtime !== undefined) {
+            if (!this.runtimeProfileDeclarer) {
+                this.sendJson(res, 503, { ok: false, message: 'Runtime profiles are not available on this node' });
+                return;
+            }
+            try {
+                profile = await this.runtimeProfileDeclarer(chatId, runtime, 'http-push');
+            }
+            catch (error) {
+                this.sendJson(res, 400, { ok: false, message: error instanceof Error ? error.message : 'Invalid runtime declaration' });
+                return;
+            }
+            if (!profile.ok) {
+                this.sendJson(res, 422, { ok: false, message: profile.error });
+                return;
+            }
+        }
         try {
             await this.pushHandler(chatId, message);
-            this.sendJson(res, 200, { ok: true, message: 'Push accepted' });
+            this.sendJson(res, 200, {
+                ok: true,
+                message: 'Push accepted',
+                ...(profile?.ok ? { profile: profile.active } : {}),
+            });
         }
         catch (err) {
             logger.error({ err, chatId }, 'Push handler error');
             const msg = err instanceof Error ? err.message : 'Push failed';
             this.sendJson(res, 500, { ok: false, message: msg });
+        }
+    }
+    /**
+     * POST /api/agent-runtime — validate-only probe (Issue #4913).
+     *
+     * Group-creation scripts call this BEFORE the group exists so an
+     * incompatible or unsupported declaration aborts creation with an
+     * actionable error instead of producing a half-configured active group.
+     * Body: { runtime: { harness, model, reasoningEffort } }.
+     */
+    async handleAgentRuntime(req, res, _params) {
+        if (!this.runtimeProfileDeclarer) {
+            this.sendJson(res, 503, { ok: false, message: 'Runtime profiles are not available on this node' });
+            return;
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(await readBody(req));
+        }
+        catch {
+            this.sendJson(res, 400, { ok: false, message: 'Invalid JSON body' });
+            return;
+        }
+        if (parsed.runtime === undefined) {
+            this.sendJson(res, 400, { ok: false, message: 'Required field: runtime' });
+            return;
+        }
+        try {
+            const result = await this.runtimeProfileDeclarer(typeof parsed.chatId === 'string' && parsed.chatId ? parsed.chatId : 'validate-only', parsed.runtime, 'agent-runtime-validate', { persist: false });
+            this.sendJson(res, result.ok ? 200 : 422, result.ok ? { ok: true, profile: result.active } : { ok: false, message: result.error });
+        }
+        catch (error) {
+            this.sendJson(res, 400, { ok: false, message: error instanceof Error ? error.message : 'Invalid runtime declaration' });
         }
     }
     /**

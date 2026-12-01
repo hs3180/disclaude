@@ -32,7 +32,7 @@ const COMMAND_FLAGS = {
     send_text: ['text', 'text-file', 'mentions'],
     send_file: ['file'],
     send_card: ['card', 'card-file'],
-    push_to_agent: ['message', 'message-file'],
+    push_to_agent: ['message', 'message-file', 'runtime'],
     send_interactive: ['question', 'question-file', 'options', 'options-file', 'action-prompts', 'action-prompts-file', 'title', 'context', 'thread-root', 'idempotency-key'],
 };
 // Issue #4705: single source of truth shared with the message builder's
@@ -304,6 +304,8 @@ async function execute(command, args, chatId, baseUrl) {
     // noise on fast-failure paths.
     let text;
     let message;
+    /** Issue #4913: optional creation-time runtime profile for push_to_agent. */
+    let runtime;
     let question;
     let filePath;
     let card;
@@ -361,6 +363,11 @@ async function execute(command, args, chatId, baseUrl) {
             message = readInput(args, 'message', 'message-file');
             if (!message) {
                 emitFail(command, 'Missing message content', 'pass --message <string>, --message-file <path>, or pipe content on stdin');
+                return 1;
+            }
+            runtime = parseJson(arg(args, 'runtime'), 'runtime');
+            if (runtime && (Array.isArray(runtime) || Object.keys(runtime).some(key => !['harness', 'model', 'reasoningEffort'].includes(key)))) {
+                emitFail(command, 'runtime must be an object declaring harness/model/reasoningEffort only');
                 return 1;
             }
         }
@@ -431,7 +438,7 @@ async function execute(command, args, chatId, baseUrl) {
         const payload = command === 'send_text' ? { ...common, text, mentions: parsedMentions }
             : command === 'send_file' ? { ...common, filePath }
                 : command === 'send_card' ? { ...common, card }
-                    : command === 'push_to_agent' ? { chatId, message }
+                    : command === 'push_to_agent' ? { chatId, message, ...(runtime ? { runtime } : {}) }
                         : command === 'request_private_input' ? { chatId, actorId: arg(args, 'actor'), sourceMessageId: arg(args, 'source'), workflow }
                             : { ...common, question, options: parsedOptions, actionPrompts: parsedActionPrompts, title: arg(args, 'title'),
                                 context: arg(args, 'context'), threadRootId, idempotencyKey };
@@ -466,7 +473,7 @@ async function execute(command, args, chatId, baseUrl) {
                 sourceMessageId: arg(args, 'source'), workflow: workflow }));
         }
         else if (command === 'push_to_agent') {
-            result = await withLogsRedirected(() => mod.push_to_agent({ chatId, message: message }));
+            result = await withLogsRedirected(() => mod.push_to_agent({ chatId, message: message, ...(runtime ? { runtime } : {}) }));
         }
         else {
             result = await withLogsRedirected(() => mod.send_interactive({ question: question, options: parsedOptions, title: arg(args, 'title'), context: arg(args, 'context'), actionPrompts: parsedActionPrompts, chatId, parentMessageId, threadRootId, idempotencyKey }));

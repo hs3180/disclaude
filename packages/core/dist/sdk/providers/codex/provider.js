@@ -50,7 +50,7 @@ import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createLogger } from '../../../utils/logger.js';
 import { Config } from '../../../config/index.js';
-import { isCodexReasoningEffort, } from '../../../config/codex-settings.js';
+import { isReasoningEffort, } from '../../../config/codex-settings.js';
 import { withCodexSourceCitations } from './source-citations.js';
 import { CodexExecRunner, } from './codex-runner.js';
 import { resolveCodexSandboxPolicy } from './sandbox-policy.js';
@@ -469,7 +469,7 @@ export class CodexAgentProvider {
         const rawEffort = options.reasoningEffort ?? options.env?.CODEX_REASONING_EFFORT?.trim() ??
             this.env.CODEX_REASONING_EFFORT?.trim() ??
             (Object.hasOwn(options, 'reasoningEffort') ? undefined : this.reasoningEffort);
-        if (rawEffort && !isCodexReasoningEffort(rawEffort)) {
+        if (rawEffort && !isReasoningEffort(rawEffort)) {
             throw new Error('Codex reasoning effort must be one of: minimal, low, medium, high, xhigh, max, ultra');
         }
         const requestedEffort = rawEffort;

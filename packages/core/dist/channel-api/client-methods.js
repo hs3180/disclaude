@@ -142,7 +142,12 @@ export async function markChatResponded(client, chatId, response) {
  */
 export async function pushToAgent(client, chatId, message, options) {
     try {
-        return await client.request('pushToAgent', { chatId, message, waitForCompletion: options?.waitForCompletion }, { timeoutMs: options?.timeoutMs });
+        return await client.request('pushToAgent', {
+            chatId,
+            message,
+            waitForCompletion: options?.waitForCompletion,
+            ...(options?.runtime ? { runtime: options.runtime } : {}),
+        }, { timeoutMs: options?.timeoutMs });
     }
     catch (error) {
         const { err, errorType } = classifyError(error);

@@ -2,11 +2,23 @@
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isReasoningEffort } from "../../core/dist/index.js";
 function validSelection(value, chatId) {
-    return value !== null && typeof value === 'object' && value.chatId === chatId
-        && typeof value.presetName === 'string' && !!value.presetName.trim()
-        && typeof value.updatedBy === 'string' && !!value.updatedBy.trim()
-        && typeof value.updatedAt === 'string' && Number.isFinite(Date.parse(value.updatedAt));
+    if (value === null || typeof value !== 'object' || value.chatId !== chatId
+        || typeof value.presetName !== 'string' || !value.presetName.trim()
+        || typeof value.updatedBy !== 'string' || !value.updatedBy.trim()
+        || typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt))) {
+        return false;
+    }
+    if (value.declared !== undefined) {
+        const { model, reasoningEffort } = value.declared;
+        if (typeof value.declared !== 'object' || value.declared === null
+            || (model !== undefined && (typeof model !== 'string' || !model.trim()))
+            || (reasoningEffort !== undefined && !isReasoningEffort(reasoningEffort))) {
+            return false;
+        }
+    }
+    return true;
 }
 /**
  * Synchronous, owner-only and atomic so pool lookup stays synchronous per
@@ -43,9 +55,15 @@ export class AgentSelectionStore {
         const selection = this.selections[chatId];
         return selection ? { ...selection } : undefined;
     }
-    set(chatId, presetName, actorId) {
+    set(chatId, presetName, actorId, extras = {}) {
         const previous = this.selections[chatId];
-        const selection = { chatId, presetName, updatedBy: actorId, updatedAt: new Date().toISOString() };
+        const selection = {
+            chatId,
+            presetName,
+            updatedBy: actorId,
+            updatedAt: new Date().toISOString(),
+            ...(extras.declared ? { declared: { ...extras.declared } } : {}),
+        };
         this.selections[chatId] = selection;
         try {
             this.write();
@@ -59,7 +77,7 @@ export class AgentSelectionStore {
             }
             throw error;
         }
-        return { ...selection };
+        return { ...selection, ...(selection.declared ? { declared: { ...selection.declared } } : {}) };
     }
     write() {
         mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });

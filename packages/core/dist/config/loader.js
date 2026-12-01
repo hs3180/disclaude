@@ -9,7 +9,7 @@ import * as yaml from 'js-yaml';
 import { createLogger } from '../utils/logger.js';
 import { resolveDefaultAgentRuntime } from './agent-runtime.js';
 import { resolveConfiguredAgents, validateResolvedAgent } from './resolved-agents.js';
-import { isCodexReasoningEffort } from './codex-settings.js';
+import { isReasoningEffort } from './codex-settings.js';
 import { channelCredentialErrors } from './channel-credentials.js';
 import { githubFeedbackErrors } from './github-feedback.js';
 const logger = createLogger('ConfigLoader');
@@ -147,7 +147,7 @@ export function validateConfig(config) {
             logger.error('CODEX_MODEL is invalid');
             return false;
         }
-        if (effort && !isCodexReasoningEffort(effort)) {
+        if (effort && !isReasoningEffort(effort)) {
             logger.error('CODEX_REASONING_EFFORT is invalid');
             return false;
         }
