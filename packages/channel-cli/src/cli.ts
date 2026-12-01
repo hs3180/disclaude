@@ -40,7 +40,7 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   send_text: ['text', 'text-file', 'mentions'],
   send_file: ['file'],
   send_card: ['card', 'card-file'],
-  push_to_agent: ['message', 'message-file'],
+  push_to_agent: ['message', 'message-file', 'runtime'],
   send_interactive: ['question', 'question-file', 'options', 'options-file', 'action-prompts', 'action-prompts-file', 'title', 'context', 'thread-root', 'idempotency-key'],
 };
 
@@ -235,6 +235,8 @@ async function execute(command: string, args: Args, chatId: string, baseUrl: str
   // noise on fast-failure paths.
   let text: string | undefined;
   let message: string | undefined;
+  /** Issue #4913: optional creation-time runtime profile for push_to_agent. */
+  let runtime: Record<string, string> | undefined;
   let question: string | undefined;
   let filePath: string | undefined;
   let card: Record<string, unknown> | undefined;
@@ -275,6 +277,10 @@ async function execute(command: string, args: Args, chatId: string, baseUrl: str
     } else if (command === 'push_to_agent') {
       message = readInput(args, 'message', 'message-file');
       if (!message) { emitFail(command, 'Missing message content', 'pass --message <string>, --message-file <path>, or pipe content on stdin'); return 1; }
+      runtime = parseJson<Record<string, string>>(arg(args, 'runtime'), 'runtime');
+      if (runtime && (Array.isArray(runtime) || Object.keys(runtime).some(key => !['harness', 'model', 'reasoningEffort'].includes(key)))) {
+        emitFail(command, 'runtime must be an object declaring harness/model/reasoningEffort only'); return 1;
+      }
     } else if (command === 'agent_task_start') {
       task = readInput(args, 'task', 'task-file');
       if (!task?.trim()) { emitFail(command, 'Missing task content', 'pass --task <string>, --task-file <path>, or pipe the task on stdin'); return 1; }
@@ -344,7 +350,7 @@ async function execute(command: string, args: Args, chatId: string, baseUrl: str
     const payload = command === 'send_text' ? { ...common, text, mentions: parsedMentions }
       : command === 'send_file' ? { ...common, filePath }
       : command === 'send_card' ? { ...common, card }
-      : command === 'push_to_agent' ? { chatId, message }
+      : command === 'push_to_agent' ? { chatId, message, ...(runtime ? { runtime } : {}) }
       : command === 'request_private_input' ? { chatId, actorId: arg(args, 'actor'), sourceMessageId: arg(args, 'source'), workflow }
       : command === 'agent_task_start' ? { chatId, task, workingDirectory, operationId }
       : command === 'agent_task_result' ? { chatId, id: taskId, ...(wait === undefined ? {} : { wait }) }
@@ -373,7 +379,7 @@ async function execute(command: string, args: Args, chatId: string, baseUrl: str
       result = await withLogsRedirected(() => mod.request_private_input({ chatId, actorId: arg(args, 'actor') as string,
         sourceMessageId: arg(args, 'source') as string, workflow: workflow as Record<string, unknown> }));
     } else if (command === 'push_to_agent') {
-      result = await withLogsRedirected(() => mod.push_to_agent({ chatId, message: message as string }));
+      result = await withLogsRedirected(() => mod.push_to_agent({ chatId, message: message as string, ...(runtime ? { runtime } : {}) }));
     } else if (command === 'agent_task_start') {
       result = await withLogsRedirected(() => mod.agent_task_start({ chatId, task: task as string, workingDirectory: workingDirectory as string, operationId: operationId as string }));
     } else if (command === 'agent_task_result') {
