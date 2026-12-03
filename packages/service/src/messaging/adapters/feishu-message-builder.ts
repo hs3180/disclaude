@@ -12,7 +12,10 @@ function buildFeishuStableToolsSection({ capabilities }: MessageBuilderStableCon
   const sendCommands = getSupportedChannelSendCommands(capabilities);
   const invoke = runningChannelCliInvocation();
   const notes = [
-    'Answer ordinary questions and present text previews in your final reply; ChatAgent delivers your final reply automatically, including requests to send or post a preview in this chat or topic. Do not call send_text for that preview. Use the channel CLI only for a delivery requested in addition to this reply (such as another chat), or for attachments/cards. For a content-only preview, return it once without an added acknowledgment or mention.',
+    // Issue #5772: "only for a delivery requested" read as a veto on the proactive
+    // next-step candidate card (Next Steps After Response asks for it), so agents
+    // listed options in prose. Name the card as an allowed delivery here.
+    'Answer ordinary questions and present text previews in your final reply; ChatAgent delivers your final reply automatically, including requests to send or post a preview in this chat or topic. Do not call send_text for that preview. Use the channel CLI only for a delivery requested in addition to this reply (such as another chat), or for attachments/cards; a next-step or feedback candidate card described under Next Steps After Response is such a delivery. For a content-only preview, return it once without an added acknowledgment or mention.',
     'The chat user cannot see or interact with the Codex TUI or local terminal. Host-local paths and file:// links are not accessible from this chat.',
     sendCommands.includes('send_file')
       ? 'When asked to receive a local file, send a chat attachment with send_file and check its successful CLI result. For a content preview, include the useful contents in your final reply. Report any delivery failure explicitly.'

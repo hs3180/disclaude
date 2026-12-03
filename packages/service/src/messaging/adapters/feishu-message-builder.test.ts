@@ -54,6 +54,24 @@ describe('MessageBuilder with Feishu sections', () => {
       expect(followUp).toContain('JSON only');
     });
 
+    // Issue #5772: the Tools section's "only for a delivery requested" wording
+    // read as a veto on the proactive next-step card that the Next Steps section
+    // asks for, so agents listed the options in prose. The card is an allowed
+    // delivery and the two sections must say so consistently.
+    it('allows the proactive next-step candidate card alongside the delivery restriction (#5772)', () => {
+      const result = messageBuilder.buildEnhancedContent({ text: '交付完成', messageId: 'current-message' }, 'current-chat', withTools(['send_text', 'send_interactive']));
+      const nextStepsAt = result.indexOf('## Next Steps After Response');
+      expect(nextStepsAt).toBeGreaterThan(0);
+      const tools = result.slice(0, nextStepsAt);
+      expect(tools).toContain('only for a delivery requested in addition to this reply');
+      expect(tools).toContain('candidate card described under Next Steps After Response is such a delivery');
+      expect(result.slice(nextStepsAt)).toContain('one candidate card with one button per option');
+      // A channel without send_interactive keeps the restriction and gets no card offer.
+      const noCards = messageBuilder.buildEnhancedContent({ text: '交付完成', messageId: 'current-message' }, 'current-chat', withTools(['send_text']));
+      expect(noCards).toContain('only for a delivery requested in addition to this reply');
+      expect(noCards).not.toContain('one button per option');
+    });
+
     it('should include Feishu platform header', () => {
       const result = messageBuilder.buildEnhancedContent({
         text: 'Hello',
