@@ -654,6 +654,33 @@ describe('MessageHandler', () => {
         expect.any(Number),
       );
     });
+
+    // Issue #5771 (logging regression): post and interactive entries keep logging
+    // their extracted text under the channel type, and unsupported types are not
+    // logged at all; attachment placeholders are covered in the file/image suite.
+    it('logs post and interactive entries as extracted text and skips unsupported types (#5771)', async () => {
+      const { handler } = createHandler();
+      await handler.handleMessageReceive(postEvent([[{ tag: 'text', text: '第一段' }]]));
+      expect(mockState.logIncomingMessage).toHaveBeenLastCalledWith('msg_post', 'user_001', 'chat_001', expect.stringContaining('第一段'), 'post', expect.any(Number));
+      await handler.handleMessageReceive({
+        event: {
+          message: {
+            message_id: 'msg_card', chat_id: 'chat_001', chat_type: 'p2p',
+            content: JSON.stringify({ header: { title: { content: '标题' } }, elements: [{ tag: 'markdown', content: '正文' }] }),
+            message_type: 'interactive', create_time: Date.now(),
+          },
+          sender: { sender_type: 'user', sender_id: { open_id: 'user_001' } },
+        },
+      } as any);
+      expect(mockState.logIncomingMessage).toHaveBeenLastCalledWith('msg_card', 'user_001', 'chat_001', 'Mocked full card content', 'interactive', expect.any(Number));
+      await handler.handleMessageReceive({
+        event: {
+          message: { message_id: 'msg_sticker', chat_id: 'chat_001', chat_type: 'p2p', content: '{}', message_type: 'sticker', create_time: Date.now() },
+          sender: { sender_type: 'user', sender_id: { open_id: 'user_001' } },
+        },
+      } as any);
+      expect(mockState.logIncomingMessage).toHaveBeenCalledTimes(2);
+    });
   });
 
   // -----------------------------------------------------------------------
@@ -1202,6 +1229,26 @@ describe('MessageHandler', () => {
       }));
       expect(firstCallArg(mockState.emitMessage).attachments).toEqual([{ fileName: 'input-a.csv', filePath: '/tmp/mh-test/downloads/input-a.csv' }]);
       expect(firstCallArg(mockState.emitMessage).content).not.toContain('sdk-token');
+    });
+
+    // Issue #5771: the log line carries the resource name and key so `history
+    // query` can expose them (parsed by history/history-query.ts).
+    it('logs the file name and key with the received placeholder (#5771)', async () => {
+      const { handler } = createHandler();
+      await handler.handleMessageReceive(fileEvent('file', { file_key: 'file_key_a', file_name: 'input a.csv' }));
+      expect(mockState.logIncomingMessage).toHaveBeenCalledWith(
+        'msg_file', 'user_001', 'chat_001',
+        '[file received] name=<input a.csv> key=<file_key_a> → /tmp/mh-test/downloads/input a.csv',
+        'file', expect.any(Number),
+      );
+    });
+
+    it('logs the image name and key without a path when no download is possible (#5771)', async () => {
+      const { handler } = createHandler({ tenantAccessToken: '' });
+      await handler.handleMessageReceive(fileEvent('image', { image_key: 'img_001' }));
+      expect(mockState.logIncomingMessage).toHaveBeenCalledWith(
+        'msg_file', 'user_001', 'chat_001', '[image received] name=<image_img_001> key=<img_001>', 'image', expect.any(Number),
+      );
     });
 
     it('uses a relative CLI output in the download directory', async () => {
