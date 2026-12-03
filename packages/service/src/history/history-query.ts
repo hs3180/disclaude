@@ -17,6 +17,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Config, MESSAGE_LOGGING } from '@disclaude/core';
+import { createLarkCliBackfillSource, mergeBackfilledDays, type HistoryBackfillSource } from './history-backfill.js';
 
 /** Direction of a logged entry, as written by MessageLogger. */
 export type HistoryDirection = 'incoming' | 'outgoing';
@@ -48,6 +49,11 @@ export interface HistoryMessage {
   messageType?: string;
   /** Attachments carried by the message; omitted when there are none. */
   attachments?: HistoryAttachment[];
+  /**
+   * True for messages listed by the channel during `backfill` (Issue #5771)
+   * instead of being read from the local day file; omitted for logged entries.
+   */
+  backfilled?: boolean;
 }
 
 export interface HistoryDay {
@@ -67,6 +73,8 @@ export interface HistoryQueryResult {
   totalMessages: number;
   /** True when `limit` dropped older messages from the result. */
   truncatedByLimit: boolean;
+  /** Issue #5771: number of messages merged in by `backfill`; present only when backfill ran. */
+  backfilledMessages?: number;
 }
 
 export interface HistoryQueryOptions {
@@ -75,6 +83,12 @@ export interface HistoryQueryOptions {
   days?: number;
   /** Return only the newest N messages across days; undefined = unlimited. */
   limit?: number;
+  /**
+   * Issue #5771: also merge messages the channel lists for the same window
+   * that are absent locally (sent before the bot joined or while it was down).
+   * `true` uses lark-cli; tests inject a fake source. Local files are never written.
+   */
+  backfill?: boolean | HistoryBackfillSource;
 }
 
 const DATE_DIR_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -148,6 +162,10 @@ function parseDayLog(raw: string): HistoryMessage[] {
  * older ones are dropped with `truncatedByLimit: true` — the day files remain
  * on disk and each day entry still reports its path for direct reads.
  * A chat without local history resolves to an empty result, not an error.
+ *
+ * With `backfill` (Issue #5771) the channel is asked for the same window —
+ * the last `days` UTC calendar dates, matching MessageLogger's day directories —
+ * and messages missing locally are merged in before `limit` is applied.
  */
 export async function queryChatHistory(options: HistoryQueryOptions): Promise<HistoryQueryResult> {
   const chatId = options.chatId?.trim();
@@ -171,6 +189,20 @@ export async function queryChatHistory(options: HistoryQueryOptions): Promise<Hi
     const messages = parseDayLog(raw);
     if (messages.length === 0) { continue; }
     days.push({ date, path: logPath, messages });
+  }
+
+  let backfilledMessages: number | undefined;
+  if (options.backfill) {
+    const source = options.backfill === true ? createLarkCliBackfillSource() : options.backfill;
+    const now = new Date();
+    const endTime = now.getTime();
+    const startTime = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - (maxDays - 1) * 86_400_000;
+    const items = await source.listMessages(chatId, { startTime, endTime });
+    const localCount = days.reduce((sum, day) => sum + day.messages.length, 0);
+    const merged = mergeBackfilledDays(days, items, { startTime, endTime });
+    backfilledMessages = merged.reduce((sum, day) => sum + day.messages.length, 0) - localCount;
+    days.length = 0;
+    days.push(...merged);
   }
 
   let truncatedByLimit = false;
@@ -199,5 +231,6 @@ export async function queryChatHistory(options: HistoryQueryOptions): Promise<Hi
     days,
     totalMessages: days.reduce((sum, day) => sum + day.messages.length, 0),
     truncatedByLimit,
+    ...(backfilledMessages !== undefined ? { backfilledMessages } : {}),
   };
 }
