@@ -168,6 +168,29 @@ describe('contextual next steps', () => {
     expect(buildNextStepGuidance(true)).not.toContain('--options');
     expect(buildNextStepGuidance(true)).not.toContain('--action-prompts');
   });
+
+  // Issue #5772: a delivery that ends on "A / B / C — I recommend A" was written
+  // up as prose, so the user had no button to click. It is one concrete choice
+  // and ships as one candidate card with one button per option; the no-padding
+  // rule still holds for a single follow-up, and flag names stay in the skill.
+  it('routes a multi-option next-step decision to one candidate card instead of prose (#5772)', () => {
+    for (const result of [buildNextStepGuidance(true), buildNextStepGuidance(), buildThreadSelfServiceGuidance(true)]) {
+      expect(result).toContain('two or more mutually exclusive next steps');
+      expect(result).toContain('one candidate card with one button per option');
+      expect(result).toContain('mark the recommended option as primary');
+      expect(result).toContain('map every button to its full action instruction');
+      expect(result).toContain('instead of listing the options only in prose');
+      expect(result).toContain('never pad it into a menu');
+      expect(result).not.toContain('--options');
+      expect(result).not.toContain('--action-prompts');
+    }
+    // Without card support the decision is asked in chat, never as a card.
+    for (const result of [buildNextStepGuidance(false), buildThreadSelfServiceGuidance(false)]) {
+      expect(result).not.toContain('one button per option');
+      expect(result).toContain('a real decision or ambiguity needs an answer');
+      expect(result).not.toContain('send_interactive');
+    }
+  });
 });
 
 describe('output and environment boundaries', () => {

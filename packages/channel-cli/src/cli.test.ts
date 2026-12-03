@@ -82,6 +82,44 @@ describe('@disclaude/channel-cli', () => {
       expect(result.diagnostic).toBeUndefined();
     } finally {fetchMock.mockRestore();}
   });
+
+  // Issue #5772: a finished delivery that ends on a decision between mutually
+  // exclusive next steps ships as ONE candidate card — one button per option,
+  // the recommendation primary, every button mapped to its full instruction,
+  // bound to the origin message and idempotent on it — through the real CLI →
+  // REST path, so the click resumes this conversation and a retry sends no
+  // duplicate card (the service-side dedupe is covered in
+  // service.send-interactive.test.ts).
+  it('delivers a multi-option next-step candidate card with one button per option (#5772)', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+      if (String(url).endsWith('/api/ping')) { return Promise.resolve(new Response(JSON.stringify({ ok: true, pong: true }))); }
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return Promise.resolve(new Response(JSON.stringify({ ok: true, success: true, messageId: 'om_card_1' })));
+    });
+    try {
+      const chatId = 'oc_0123456789012345678901234567890123';
+      const options = [
+        { text: '补依赖退役步骤（推荐）', value: 'retirement', type: 'primary' },
+        { text: '先跑一遍验收流程', value: 'acceptance' },
+        { text: '暂停，等我反馈', value: 'hold' },
+      ];
+      const actionPrompts = {
+        retirement: '把依赖退役步骤补进当前验收流程并更新文档。',
+        acceptance: '按当前验收流程完整跑一遍并汇报结果。',
+        hold: '暂停后续工作，等待我的反馈。',
+      };
+      const { code, writes } = await capture([
+        'send_interactive', '--chat', chatId, '--base-url', 'http://127.0.0.1:19200',
+        '--question', '交付完成。下一步选一个（建议 A）', '--options', JSON.stringify(options), '--action-prompts', JSON.stringify(actionPrompts),
+        '--parent', 'om_origin', '--thread-root', 'om_origin', '--idempotency-key', 'next-step:om_origin',
+      ]);
+      expect(code).toBe(0);
+      expect(JSON.parse(writes[0])).toMatchObject({ ok: true, command: 'send_interactive' });
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]).toMatchObject({ chatId, options, actionPrompts, threadId: 'om_origin', threadRootId: 'om_origin', idempotencyKey: 'next-step:om_origin' });
+    } finally {fetchMock.mockRestore();}
+  });
   it('exposes the packaged command surface in help', () => {
     expect(HELP).toContain('send_interactive');
     expect(HELP).toContain('disclaude channel');

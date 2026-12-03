@@ -168,11 +168,18 @@ Read downloaded resources before relying on them. The --thread value must belong
 ${buildContextualNextStepGuidance(supportsCards)}`;
 }
 
-/** Shared policy for ordinary chats and topic threads; each prompt includes it once. */
+/**
+ * Shared policy for ordinary chats and topic threads; each prompt includes it once.
+ *
+ * Issue #5772: a finished delivery that ends on a decision between two or more
+ * mutually exclusive next steps was being written up as prose ("A / B / C, I
+ * recommend A"), so the user had no button to click. Such a decision is one
+ * concrete choice: it ships as one candidate card with one button per option.
+ */
 function buildContextualNextStepGuidance(supportsCards?: boolean): string {
   const delivery = supportsCards === false
     ? 'Offer the recommendation briefly in chat; ask a question only when a real decision or ambiguity needs an answer.'
-    : 'Use one concise send_interactive card when a concrete choice or feedback request materially benefits from buttons; otherwise recommend it briefly in chat.';
+    : 'Use one concise send_interactive card when a concrete choice or feedback request materially benefits from buttons; otherwise recommend it briefly in chat. A decision between two or more mutually exclusive next steps is such a choice: send one candidate card with one button per option, mark the recommended option as primary, and map every button to its full action instruction instead of listing the options only in prose. A single follow-up still gets one button; never pad it into a menu.';
   return `After substantive work, proactively offer one concrete, optional next step when it advances the user's stated goal, even when the immediate request is complete. Ground it in current context, constraints, prior decisions, findings or artifacts. Skip routine exchanges and finish naturally when no useful continuation is apparent. Do not invent goals, add generic menus, repeat answered questions, or start optional work before the user chooses. ${delivery}
 
 Base feedback-related choices only on feedback already received. After sending a preview with no reviewer feedback, confirm delivery and finish; revisit revision when specific feedback arrives. Do not ask the user to precommit to hypothetical future feedback.
