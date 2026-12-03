@@ -17,9 +17,27 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Config, MESSAGE_LOGGING } from '@disclaude/core';
+import { createLarkCliBackfillSource, mergeBackfilledDays, type HistoryBackfillSource } from './history-backfill.js';
 
 /** Direction of a logged entry, as written by MessageLogger. */
 export type HistoryDirection = 'incoming' | 'outgoing';
+
+/**
+ * Attachment carried by a logged channel message (Issue #5771).
+ *
+ * MessageLogger records non-text messages as a `[<type> received]` placeholder
+ * whose fields are re-parsed here; the file was already downloaded at receive
+ * time, so nothing here touches the channel.
+ */
+export interface HistoryAttachment {
+  /** Channel message type of the attachment (`file`, `image`, `audio`, `video`, `media`). */
+  type: string;
+  /** Channel resource key for re-downloading; absent for entries logged before #5771 or when the channel carried none. */
+  fileKey?: string;
+  fileName?: string;
+  /** Local download path recorded at receive time; absent when the download failed or was skipped. */
+  localPath?: string;
+}
 
 export interface HistoryMessage {
   direction: HistoryDirection;
@@ -27,6 +45,15 @@ export interface HistoryMessage {
   timestamp: string;
   messageId: string;
   content: string;
+  /** Channel message type when the logged content identifies it (attachment placeholder, card); omitted for plain text. */
+  messageType?: string;
+  /** Attachments carried by the message; omitted when there are none. */
+  attachments?: HistoryAttachment[];
+  /**
+   * True for messages listed by the channel during `backfill` (Issue #5771)
+   * instead of being read from the local day file; omitted for logged entries.
+   */
+  backfilled?: boolean;
 }
 
 export interface HistoryDay {
@@ -46,6 +73,8 @@ export interface HistoryQueryResult {
   totalMessages: number;
   /** True when `limit` dropped older messages from the result. */
   truncatedByLimit: boolean;
+  /** Issue #5771: number of messages merged in by `backfill`; present only when backfill ran. */
+  backfilledMessages?: number;
 }
 
 export interface HistoryQueryOptions {
@@ -54,10 +83,57 @@ export interface HistoryQueryOptions {
   days?: number;
   /** Return only the newest N messages across days; undefined = unlimited. */
   limit?: number;
+  /**
+   * Issue #5771: also merge messages the channel lists for the same window
+   * that are absent locally (sent before the bot joined or while it was down).
+   * `true` uses lark-cli; tests inject a fake source. Local files are never written.
+   */
+  backfill?: boolean | HistoryBackfillSource;
 }
 
 const DATE_DIR_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const ENTRY_PATTERN = /^(👤|🤖) \[([^\]]*)\] \(([^)]*)\)\n/;
+/**
+ * MessageLogger placeholder for non-text messages: `[<type> received] name=<n> key=<k> → <path>`.
+ * `name=`/`key=` were added by #5771; the pre-#5771 form is `[<type> received] → <path>`
+ * (or no path when the download failed), so every field after the type is optional.
+ */
+const RECEIVED_PATTERN = /^\[([a-z_]+) received\](.*)$/;
+const RECEIVED_FIELD_PATTERN = / (name|key)=<([^>]*)>/g;
+const RECEIVED_PATH_PATTERN = / → (.+)$/;
+/** Placeholders `extractMessageText` / `extractFullCardContent` leave for cards and shared contacts. */
+const TYPE_PLACEHOLDER_PATTERNS: Array<[RegExp, string]> = [
+  [/^\[Interactive Card\]/, 'interactive'],
+  [/^\[分享的群名片/, 'share_chat'],
+  [/^\[分享的联系人名片/, 'share_user'],
+];
+
+/**
+ * Recover `messageType` and `attachments` from a logged entry's content (Issue #5771).
+ * Returns undefined for plain text so the pre-#5771 output shape is unchanged;
+ * `post` text is logged flattened and cannot be told apart from `text`.
+ */
+function parseLoggedNonText(content: string): Pick<HistoryMessage, 'messageType' | 'attachments'> | undefined {
+  const received = RECEIVED_PATTERN.exec(content);
+  if (!received) {
+    const placeholder = TYPE_PLACEHOLDER_PATTERNS.find(([pattern]) => pattern.test(content));
+    return placeholder ? { messageType: placeholder[1] } : undefined;
+  }
+  const [, type, rest] = received;
+  const fields: Record<string, string> = {};
+  for (const [, name, value] of rest.matchAll(RECEIVED_FIELD_PATTERN)) { fields[name] = value; }
+  const pathMatch = RECEIVED_PATH_PATTERN.exec(rest);
+  const localPath = pathMatch ? pathMatch[1] : undefined;
+  return {
+    messageType: type,
+    attachments: [{
+      type,
+      ...(fields.key ? { fileKey: fields.key } : {}),
+      ...(fields.name ? { fileName: fields.name } : {}),
+      ...(localPath ? { localPath } : {}),
+    }],
+  };
+}
 
 function parseDayLog(raw: string): HistoryMessage[] {
   const messages: HistoryMessage[] = [];
@@ -66,11 +142,13 @@ function parseDayLog(raw: string): HistoryMessage[] {
     if (!block.trim()) { continue; }
     const match = ENTRY_PATTERN.exec(block);
     if (!match) { continue; } // Unrecognized lines are preserved by reading the file directly.
+    const content = block.slice(match[0].length).replace(/\n+$/, '');
     messages.push({
       direction: match[1] === '👤' ? 'incoming' : 'outgoing',
       timestamp: match[2],
       messageId: match[3],
-      content: block.slice(match[0].length).replace(/\n+$/, ''),
+      content,
+      ...parseLoggedNonText(content),
     });
   }
   return messages;
@@ -84,6 +162,10 @@ function parseDayLog(raw: string): HistoryMessage[] {
  * older ones are dropped with `truncatedByLimit: true` — the day files remain
  * on disk and each day entry still reports its path for direct reads.
  * A chat without local history resolves to an empty result, not an error.
+ *
+ * With `backfill` (Issue #5771) the channel is asked for the same window —
+ * the last `days` UTC calendar dates, matching MessageLogger's day directories —
+ * and messages missing locally are merged in before `limit` is applied.
  */
 export async function queryChatHistory(options: HistoryQueryOptions): Promise<HistoryQueryResult> {
   const chatId = options.chatId?.trim();
@@ -107,6 +189,20 @@ export async function queryChatHistory(options: HistoryQueryOptions): Promise<Hi
     const messages = parseDayLog(raw);
     if (messages.length === 0) { continue; }
     days.push({ date, path: logPath, messages });
+  }
+
+  let backfilledMessages: number | undefined;
+  if (options.backfill) {
+    const source = options.backfill === true ? createLarkCliBackfillSource() : options.backfill;
+    const now = new Date();
+    const endTime = now.getTime();
+    const startTime = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - (maxDays - 1) * 86_400_000;
+    const items = await source.listMessages(chatId, { startTime, endTime });
+    const localCount = days.reduce((sum, day) => sum + day.messages.length, 0);
+    const merged = mergeBackfilledDays(days, items, { startTime, endTime });
+    backfilledMessages = merged.reduce((sum, day) => sum + day.messages.length, 0) - localCount;
+    days.length = 0;
+    days.push(...merged);
   }
 
   let truncatedByLimit = false;
@@ -135,5 +231,6 @@ export async function queryChatHistory(options: HistoryQueryOptions): Promise<Hi
     days,
     totalMessages: days.reduce((sum, day) => sum + day.messages.length, 0),
     truncatedByLimit,
+    ...(backfilledMessages !== undefined ? { backfilledMessages } : {}),
   };
 }
