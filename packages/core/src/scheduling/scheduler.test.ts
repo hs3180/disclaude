@@ -23,6 +23,7 @@ import {
 } from './scheduler.js';
 import { TurnSupersededError } from '../messaging/turn-superseded-error.js';
 import { TaskFailureStore } from './task-failure-store.js';
+import { FixedTextDeliveryStore } from './fixed-text-delivery-store.js';
 import type { ScheduleManager } from './schedule-manager.js';
 import type { ScheduledTask } from './scheduled-task.js';
 import type { CooldownManager } from './cooldown-manager.js';
@@ -2003,30 +2004,204 @@ describe('Scheduler', () => {
     });
 
     it('should report a duplicate tick instead of queueing a second send while a delivery is in flight', async () => {
-      let release!: (messageId: string) => void;
-      const sendMessage = vi.fn().mockImplementation(
-        () => new Promise<string | void>((resolve) => { release = resolve; }),
-      );
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      try {
+        let release!: (messageId: string) => void;
+        const sendMessage = vi.fn().mockImplementation(
+          () => new Promise<string | void>((resolve) => { release = resolve; }),
+        );
+        const task = fixedTextTask();
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        const laneScheduler = createLaneScheduler({ sendMessage });
+        laneScheduler.addTask(task);
+
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(1);
+        }, { timeout: 2000 });
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await flushPending();
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+
+        release('om_fixed_1');
+        await flushPending();
+        // The lane is free again and a new minute is a new occurrence, so a
+        // later tick delivers once more.
+        vi.setSystemTime(new Date('2026-12-04T22:41:00Z'));
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(2);
+        }, { timeout: 2000 });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should deliver one occurrence once, even when the tick repeats within the scheduled minute', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:20Z'));
+      try {
+        const task = fixedTextTask({ timezone: 'UTC' });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        const sendMessage = vi.fn().mockResolvedValue(undefined);
+        const laneScheduler = createLaneScheduler({ sendMessage });
+        laneScheduler.addTask(task);
+
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await flushPending(8);
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+
+        // Same occurrence (22:40 UTC): a repeated tick must not send again,
+        // even though the lane is free again.
+        vi.setSystemTime(new Date('2026-12-04T22:40:50Z'));
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await flushPending(8);
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+
+        // The next minute is a new, independent occurrence.
+        vi.setSystemTime(new Date('2026-12-04T22:41:00Z'));
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(2);
+        }, { timeout: 2000 });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should persist the reservation and record the transport outcome of the occurrence', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      try {
+        const task = fixedTextTask({ timezone: 'UTC' });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        const sendMessage = vi.fn().mockResolvedValue('om_fixed_1');
+        const deliveryStore = {
+          reserve: vi.fn().mockResolvedValue({ kind: 'reserved' }),
+          settle: vi.fn().mockResolvedValue(undefined),
+        } as unknown as FixedTextDeliveryStore;
+        const laneScheduler = new Scheduler({
+          scheduleManager: mockScheduleManager,
+          callbacks: { sendMessage },
+          inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory,
+          deliveryStore,
+        });
+        laneScheduler.addTask(task);
+
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(1);
+        }, { timeout: 2000 });
+        await flushPending(8);
+        expect(deliveryStore.reserve).toHaveBeenCalledWith('fixed-1', 'fixed-1@2026-12-04T22:40+00:00');
+        expect(deliveryStore.settle).toHaveBeenCalledWith('fixed-1', 'fixed-1@2026-12-04T22:40+00:00', 'accepted', { messageId: 'om_fixed_1' });
+
+        // A rejected transport settles the next occurrence as rejected, once.
+        sendMessage.mockRejectedValueOnce(new Error('feishu 500'));
+        vi.setSystemTime(new Date('2026-12-04T22:41:00Z'));
+        await expectNoUnhandledRejection(async () => {
+          void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+          await flushPending(8);
+        });
+        expect(sendMessage).toHaveBeenCalledTimes(2);
+        expect(deliveryStore.settle).toHaveBeenLastCalledWith('fixed-1', 'fixed-1@2026-12-04T22:41+00:00', 'rejected', { reason: 'Error' });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should leave the body unattempted when the occurrence reservation cannot be persisted', async () => {
       const task = fixedTextTask();
       vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
-      const laneScheduler = createLaneScheduler({ sendMessage });
+      const sendMessage = vi.fn().mockResolvedValue(undefined);
+      const deliveryStore = {
+        reserve: vi.fn().mockResolvedValue({ kind: 'persist-failed' }),
+        settle: vi.fn().mockResolvedValue(undefined),
+      } as unknown as FixedTextDeliveryStore;
+      const laneScheduler = new Scheduler({
+        scheduleManager: mockScheduleManager,
+        callbacks: { sendMessage },
+        inputMessageRouter: mockRouter,
+        jobFactory: testJobFactory,
+        deliveryStore,
+      });
       laneScheduler.addTask(task);
 
-      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
-      await vi.waitFor(() => {
-        expect(sendMessage).toHaveBeenCalledTimes(1);
-      }, { timeout: 2000 });
-      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
-      await flushPending();
-      expect(sendMessage).toHaveBeenCalledTimes(1);
+      await expectNoUnhandledRejection(async () => {
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await flushPending(8);
+      });
+      expect(sendMessage).not.toHaveBeenCalled();
+      // Nothing was attempted, so there is no outcome to record.
+      expect(deliveryStore.settle).not.toHaveBeenCalled();
+      expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
+    });
 
-      release('om_fixed_1');
-      await flushPending();
-      // The lane is free again, so a later tick delivers once more.
-      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
-      await vi.waitFor(() => {
-        expect(sendMessage).toHaveBeenCalledTimes(2);
-      }, { timeout: 2000 });
+    it('should never resend an occurrence that a previous process already attempted', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      const dir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'fixed-text-lane-'));
+      try {
+        const sendMessage = vi.fn().mockResolvedValue(undefined);
+        const recordFile = path.join(dir, 'fixed-1.json');
+        const settledStateOnDisk = async (occurrenceKey: string): Promise<string | undefined> => {
+          const parsed = JSON.parse(await fsPromises.readFile(recordFile, 'utf-8')) as {
+            deliveries: { occurrenceKey: string; state: string }[];
+          };
+          return parsed.deliveries.find((record) => record.occurrenceKey === occurrenceKey)?.state;
+        };
+        // The previous process died while sending this occurrence: its
+        // reservation is still `reserved` on disk.
+        const previous = new FixedTextDeliveryStore({ dir });
+        await previous.reserve('fixed-1', 'fixed-1@2026-12-04T22:40+00:00');
+
+        const createPersistedScheduler = (): Scheduler => new Scheduler({
+          scheduleManager: mockScheduleManager,
+          callbacks: { sendMessage },
+          inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory,
+          deliveryStore: new FixedTextDeliveryStore({ dir }),
+        });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(fixedTextTask({ timezone: 'UTC' }));
+        const laneScheduler = createPersistedScheduler();
+        laneScheduler.addTask(fixedTextTask({ timezone: 'UTC' }));
+
+        // Same occurrence: settled as uncertain by this start, never resent.
+        // (The store does real file I/O; wait for the recovery to land on disk.)
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => expect(settledStateOnDisk('fixed-1@2026-12-04T22:40+00:00')).resolves.toBe('uncertain'), { timeout: 2000 });
+        await flushPending();
+        expect(sendMessage).not.toHaveBeenCalled();
+
+        // The next minute is a new occurrence and is delivered once; its
+        // outcome is persisted before the lane is released.
+        vi.setSystemTime(new Date('2026-12-04T22:41:00Z'));
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(1);
+        }, { timeout: 2000 });
+        await vi.waitFor(() => expect(settledStateOnDisk('fixed-1@2026-12-04T22:41+00:00')).resolves.toBe('accepted'), { timeout: 2000 });
+
+        // A restart (same records, same minute) does not deliver it again.
+        // Negative check behind real file I/O: give the skipped delivery time
+        // to reach its decision before asserting that nothing was sent.
+        const restarted = createPersistedScheduler();
+        restarted.addTask(fixedTextTask({ timezone: 'UTC' }));
+        void restarted.getActiveJobs()[0].job.fireOnTick();
+        await new Promise<void>((resolve) => { setTimeout(resolve, 150); });
+        await flushPending();
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+        const records = await new FixedTextDeliveryStore({ dir }).list('fixed-1');
+        expect(records.map((record) => [record.occurrenceKey, record.state])).toEqual([
+          ['fixed-1@2026-12-04T22:41+00:00', 'accepted'],
+          ['fixed-1@2026-12-04T22:40+00:00', 'uncertain'],
+        ]);
+      } finally {
+        vi.useRealTimers();
+        await fsPromises.rm(dir, { recursive: true, force: true });
+      }
     });
 
     it.each([
@@ -2089,41 +2264,49 @@ describe('Scheduler', () => {
     });
 
     it('should keep the transport outcome when the failure-streak store itself fails', async () => {
-      const task = fixedTextTask();
-      vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
-      const sendMessage = vi.fn().mockResolvedValue(undefined);
-      const failureStore = {
-        recordFailure: vi.fn().mockRejectedValue(new Error('EIO')),
-        recordSuccess: vi.fn().mockRejectedValue(new Error('EIO')),
-        getStreak: vi.fn().mockResolvedValue(0),
-      } as unknown as TaskFailureStore;
-      const laneScheduler = new Scheduler({
-        scheduleManager: mockScheduleManager,
-        callbacks: { sendMessage },
-        inputMessageRouter: mockRouter,
-        jobFactory: testJobFactory,
-        failureStore,
-      });
-      laneScheduler.addTask(task);
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      try {
+        const task = fixedTextTask({ timezone: 'UTC' });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        const sendMessage = vi.fn().mockResolvedValue(undefined);
+        const failureStore = {
+          recordFailure: vi.fn().mockRejectedValue(new Error('EIO')),
+          recordSuccess: vi.fn().mockRejectedValue(new Error('EIO')),
+          getStreak: vi.fn().mockResolvedValue(0),
+        } as unknown as TaskFailureStore;
+        const laneScheduler = new Scheduler({
+          scheduleManager: mockScheduleManager,
+          callbacks: { sendMessage },
+          inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory,
+          failureStore,
+        });
+        laneScheduler.addTask(task);
 
-      // 1) accepted: the streak store failing must not count a rejection.
-      await expectNoUnhandledRejection(async () => {
-        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
-        await flushPending(8);
-      });
-      expect(sendMessage).toHaveBeenCalledTimes(1);
-      expect(failureStore.recordSuccess).toHaveBeenCalledTimes(1);
-      expect(failureStore.recordFailure).not.toHaveBeenCalled();
+        // 1) accepted: the streak store failing must not count a rejection.
+        await expectNoUnhandledRejection(async () => {
+          void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+          await flushPending(8);
+        });
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+        expect(failureStore.recordSuccess).toHaveBeenCalledTimes(1);
+        expect(failureStore.recordFailure).not.toHaveBeenCalled();
 
-      // 2) rejected: a failing store must not surface an unhandled rejection.
-      sendMessage.mockRejectedValueOnce(new Error('feishu 500'));
-      await expectNoUnhandledRejection(async () => {
-        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
-        await flushPending(8);
-      });
-      expect(sendMessage).toHaveBeenCalledTimes(2);
-      expect(failureStore.recordFailure).toHaveBeenCalledTimes(1);
-      expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
+        // 2) rejected (next occurrence): a failing store must not surface an
+        // unhandled rejection.
+        sendMessage.mockRejectedValueOnce(new Error('feishu 500'));
+        vi.setSystemTime(new Date('2026-12-04T22:41:00Z'));
+        await expectNoUnhandledRejection(async () => {
+          void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+          await flushPending(8);
+        });
+        expect(sendMessage).toHaveBeenCalledTimes(2);
+        expect(failureStore.recordFailure).toHaveBeenCalledTimes(1);
+        expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 

@@ -20,6 +20,13 @@ import { CooldownManager } from './cooldown-manager.js';
 import type { ScheduleManager } from './schedule-manager.js';
 import { DEFAULT_TIMEZONE, type ScheduledTask } from './scheduled-task.js';
 import type { TaskFailureStore } from './task-failure-store.js';
+import {
+  FixedTextDeliveryStore,
+  formatFixedTextOccurrence,
+  type FixedTextDeliveryState,
+  type ReservationResult,
+  type SettledDeliveryState,
+} from './fixed-text-delivery-store.js';
 import { MessageRoutingError, type MessageRouter as InputMessageRouter } from '../messaging/message-router.js';
 import { TurnSupersededError } from '../messaging/turn-superseded-error.js';
 import type { SystemMessage } from '../types/message.js';
@@ -378,6 +385,14 @@ export interface SchedulerOptions {
    */
   failureStore?: TaskFailureStore;
   /**
+   * Issue #5777: file-backed occurrence reservations for the fixed-text
+   * outbound lane. When wired, at-most-once delivery of one occurrence
+   * survives restarts and a delivery interrupted by a crash is never resent;
+   * when absent, the Scheduler keeps reservations in memory only (they are
+   * lost on restart, like any cron state).
+   */
+  deliveryStore?: FixedTextDeliveryStore;
+  /**
    * Input MessageRouter for routing scheduled tasks as SystemMessage.
    * Issue #3582: Routes through existing agents via AgentPool.
    */
@@ -392,6 +407,13 @@ export interface SchedulerOptions {
   /** Direct runner for command schedules; defaults to /bin/sh -c. */
   commandRunner?: CommandRunner;
 }
+
+/**
+ * Issue #5777: ceiling for the in-memory occurrence reservations used when no
+ * FixedTextDeliveryStore is injected. The oldest entry is dropped beyond it,
+ * so a long-lived process never grows the fallback map without bound.
+ */
+const OUTBOUND_DELIVERY_MEMORY_LIMIT = 4096;
 
 /**
  * Scheduler - Manages cron-based task execution.
@@ -440,6 +462,14 @@ export class Scheduler {
    */
   private readonly activeOutboundDeliveries = new Map<string, string>();
   /**
+   * Issue #5777: occurrence reservations (fixed-text lane) keyed by
+   * occurrence key. Only the FALLBACK used when no
+   * {@link FixedTextDeliveryStore} is injected; bounded by pruning the oldest
+   * entries once {@link OUTBOUND_DELIVERY_MEMORY_LIMIT} is exceeded.
+   */
+  private readonly outboundDeliveryStates = new Map<string, FixedTextDeliveryState>();
+  private readonly deliveryStore?: FixedTextDeliveryStore;
+  /**
    * Resolves when all running tasks have completed.
    * Created lazily when the first task starts; resolved and cleared when
    * activeExecutions drains to zero. Used by stop() for graceful shutdown
@@ -474,6 +504,7 @@ export class Scheduler {
     this.inputMessageRouter = options.inputMessageRouter;
     this.jobFactory = options.jobFactory;
     this.failureStore = options.failureStore;
+    this.deliveryStore = options.deliveryStore;
     this.commandRunner = options.commandRunner ?? defaultCommandRunner;
     logger.info('Scheduler created');
   }
@@ -584,6 +615,9 @@ export class Scheduler {
 
     try {
       const timezone = task.timezone || DEFAULT_TIMEZONE;
+      // Issue #5777: cron 3.5.0 invokes onTick as `callback(context, onComplete)`
+      // without a fire date, so executeTask stamps the occurrence with the wall
+      // clock at tick time (minute granularity, schedule timezone).
       const onTick = () => this.executeTask(task);
       // Issue #4218 (fix A): use the injected job factory when provided so tests
       // can run deterministically (no real OS timer). Default = real CronJob,
@@ -765,7 +799,7 @@ ${task.prompt ?? ''}`;
    * - `rejected`: the transport threw. No retry here (#507): a blind retry
    *   after a slow success would double-deliver.
    */
-  private async executeFixedTextDelivery(task: ScheduledTask): Promise<void> {
+  private async executeFixedTextDelivery(task: ScheduledTask, scheduledFor: Date): Promise<void> {
     if (this.activeOutboundDeliveries.has(task.id)) {
       logger.info(
         { taskId: task.id, name: task.name, outcome: 'unattempted', reason: 'delivery-in-progress' },
@@ -780,6 +814,9 @@ ${task.prompt ?? ''}`;
         this._drainResolve = resolve;
       });
     }
+    // Issue #5777: one occurrence = the task ID + the normalized scheduled
+    // minute (wall clock in the schedule's timezone, with its UTC offset).
+    const occurrenceKey = formatFixedTextOccurrence(task.id, scheduledFor, task.timezone || DEFAULT_TIMEZONE);
     try {
       // Pre-transport admission: the schedule must still exist, be enabled and
       // carry the same definition (recipient + body) as the registered job.
@@ -803,7 +840,7 @@ ${task.prompt ?? ''}`;
       }
       const skipped = (reason: string): void => {
         logger.info(
-          { taskId: task.id, name: task.name, outcome: 'unattempted', reason },
+          { taskId: task.id, name: task.name, occurrenceKey, outcome: 'unattempted', reason },
           'Fixed-text delivery skipped before the transport call'
         );
       };
@@ -812,31 +849,119 @@ ${task.prompt ?? ''}`;
       if (!current.chatId || !current.text) { skipped('definition-invalid'); return; }
       if (deliveryGeneration !== this.commandStopGeneration) { skipped('cancelled-before-send'); return; }
 
+      // Issue #5777: reserve the occurrence right before the transport call.
+      // An occurrence is attempted at most once: a duplicate tick, a hot
+      // reload or a restart finds the record and leaves the body unattempted.
+      const reservation = await this.reserveOutboundOccurrence(task.id, occurrenceKey);
+      if (reservation.kind === 'persist-failed') {
+        logger.warn(
+          { taskId: task.id, name: task.name, occurrenceKey, outcome: 'unattempted', reason: 'reservation-persist-failed' },
+          'Fixed-text delivery skipped - the occurrence reservation could not be persisted'
+        );
+        return;
+      }
+      if (reservation.kind !== 'reserved') {
+        logger.info(
+          {
+            taskId: task.id,
+            name: task.name,
+            occurrenceKey,
+            outcome: reservation.kind === 'already-settled' ? reservation.state : 'unattempted',
+            reason: reservation.kind === 'already-settled' ? 'occurrence-already-recorded' : 'occurrence-in-progress',
+          },
+          'Fixed-text delivery not attempted - the occurrence is in progress or already recorded'
+        );
+        return;
+      }
+      // stop() may have been requested while the reservation was being written.
+      if (deliveryGeneration !== this.commandStopGeneration) {
+        await this.settleOutboundOccurrence(task.id, occurrenceKey, 'unattempted', { reason: 'cancelled-before-send' });
+        skipped('cancelled-before-send');
+        return;
+      }
+
       try {
         const messageId = await this.callbacks.sendMessage(current.chatId, current.text);
+        const transportMessageId = typeof messageId === 'string' ? messageId : undefined;
         logger.info(
           {
             taskId: task.id,
             name: task.name,
             chatId: current.chatId,
-            messageId: typeof messageId === 'string' ? messageId : undefined,
+            messageId: transportMessageId,
+            occurrenceKey,
             outcome: 'accepted',
           },
           'Fixed-text delivery accepted by the transport'
         );
         // Bookkeeping after the outcome is recorded: a streak-store failure
         // must not turn an accepted delivery into a counted rejection.
+        await this.settleOutboundOccurrence(task.id, occurrenceKey, 'accepted', { messageId: transportMessageId });
         await this.settleFailureStreak(task.id, true);
       } catch (error) {
+        await this.settleOutboundOccurrence(task.id, occurrenceKey, 'rejected', {
+          reason: error instanceof Error ? error.name : 'UnknownError',
+        });
         const streak = await this.settleFailureStreak(task.id, false);
         logger.warn(
-          { err: error, taskId: task.id, name: task.name, chatId: current.chatId, streak, outcome: 'rejected' },
+          { err: error, taskId: task.id, name: task.name, chatId: current.chatId, occurrenceKey, streak, outcome: 'rejected' },
           'Fixed-text delivery rejected by the transport'
         );
       }
     } finally {
       this.activeOutboundDeliveries.delete(task.id);
       this.resolveDrainIfNeeded();
+    }
+  }
+
+  /**
+   * Issue #5777: reserve one fixed-text occurrence (at most once per
+   * occurrence). Routes through the injected FixedTextDeliveryStore when
+   * present (restart-surviving, crash-safe), otherwise the in-memory fallback.
+   * Never throws: any store failure is reported as "not granted".
+   */
+  private async reserveOutboundOccurrence(taskId: string, occurrenceKey: string): Promise<ReservationResult> {
+    if (this.deliveryStore) {
+      try {
+        return await this.deliveryStore.reserve(taskId, occurrenceKey);
+      } catch (error) {
+        logger.warn({ err: error, taskId, occurrenceKey }, 'Fixed-text occurrence reservation failed');
+        return { kind: 'persist-failed' };
+      }
+    }
+    const existing = this.outboundDeliveryStates.get(occurrenceKey);
+    if (existing) {
+      return existing === 'reserved' ? { kind: 'in-progress' } : { kind: 'already-settled', state: existing };
+    }
+    this.outboundDeliveryStates.set(occurrenceKey, 'reserved');
+    if (this.outboundDeliveryStates.size > OUTBOUND_DELIVERY_MEMORY_LIMIT) {
+      const oldest = this.outboundDeliveryStates.keys().next().value;
+      if (oldest !== undefined) { this.outboundDeliveryStates.delete(oldest); }
+    }
+    return { kind: 'reserved' };
+  }
+
+  /**
+   * Issue #5777: record the final state of a reserved occurrence. Never
+   * throws: the transport outcome is already logged, and a record-store
+   * failure must not surface as an unhandled rejection from the cron tick.
+   * (A final state that never reaches disk leaves the record `reserved`, which
+   * the next start settles as `uncertain` — still never resent.)
+   */
+  private async settleOutboundOccurrence(
+    taskId: string,
+    occurrenceKey: string,
+    state: SettledDeliveryState,
+    detail: { messageId?: string; reason?: string } = {},
+  ): Promise<void> {
+    try {
+      if (this.deliveryStore) {
+        await this.deliveryStore.settle(taskId, occurrenceKey, state, detail);
+        return;
+      }
+      this.outboundDeliveryStates.set(occurrenceKey, state);
+    } catch (error) {
+      logger.warn({ err: error, taskId, occurrenceKey }, 'Failed to record the fixed-text delivery outcome');
     }
   }
 
@@ -864,8 +989,10 @@ ${task.prompt ?? ''}`;
    * Issue #3894: Added timeout protection for route execution.
    *
    * @param task - Task to execute
+   * @param tickedAt - Wall clock when the cron job fired (cron passes no fire
+   *   date). Identifies the occurrence of a fixed-text delivery (Issue #5777).
    */
-  private async executeTask(task: ScheduledTask): Promise<void> {
+  private async executeTask(task: ScheduledTask, tickedAt: Date = new Date()): Promise<void> {
     // Issue #869: Check cooldown period first
     if (task.cooldownPeriod && this.cooldownManager) {
       const isInCooldown = await this.cooldownManager.isInCooldown(task.id, task.cooldownPeriod);
@@ -896,7 +1023,7 @@ ${task.prompt ?? ''}`;
     // the isChatBusy gate below (which protect in-flight conversations) do not
     // apply to it; prompt/command schedules keep the unchanged admission rules.
     if (task.text !== undefined) {
-      await this.executeFixedTextDelivery(task);
+      await this.executeFixedTextDelivery(task, tickedAt);
       return;
     }
 
