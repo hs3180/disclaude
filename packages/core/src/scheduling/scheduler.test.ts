@@ -2087,6 +2087,44 @@ describe('Scheduler', () => {
       expect(failureStore.recordFailure).toHaveBeenCalledWith('fixed-1');
       expect(failureStore.recordSuccess).not.toHaveBeenCalled();
     });
+
+    it('should keep the transport outcome when the failure-streak store itself fails', async () => {
+      const task = fixedTextTask();
+      vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+      const sendMessage = vi.fn().mockResolvedValue(undefined);
+      const failureStore = {
+        recordFailure: vi.fn().mockRejectedValue(new Error('EIO')),
+        recordSuccess: vi.fn().mockRejectedValue(new Error('EIO')),
+        getStreak: vi.fn().mockResolvedValue(0),
+      } as unknown as TaskFailureStore;
+      const laneScheduler = new Scheduler({
+        scheduleManager: mockScheduleManager,
+        callbacks: { sendMessage },
+        inputMessageRouter: mockRouter,
+        jobFactory: testJobFactory,
+        failureStore,
+      });
+      laneScheduler.addTask(task);
+
+      // 1) accepted: the streak store failing must not count a rejection.
+      await expectNoUnhandledRejection(async () => {
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await flushPending(8);
+      });
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      expect(failureStore.recordSuccess).toHaveBeenCalledTimes(1);
+      expect(failureStore.recordFailure).not.toHaveBeenCalled();
+
+      // 2) rejected: a failing store must not surface an unhandled rejection.
+      sendMessage.mockRejectedValueOnce(new Error('feishu 500'));
+      await expectNoUnhandledRejection(async () => {
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await flushPending(8);
+      });
+      expect(sendMessage).toHaveBeenCalledTimes(2);
+      expect(failureStore.recordFailure).toHaveBeenCalledTimes(1);
+      expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
+    });
   });
 
   describe('executeTask stale job detection (Issue #3929)', () => {

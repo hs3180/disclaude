@@ -814,7 +814,6 @@ ${task.prompt ?? ''}`;
 
       try {
         const messageId = await this.callbacks.sendMessage(current.chatId, current.text);
-        await this.clearFailureStreak(task.id);
         logger.info(
           {
             taskId: task.id,
@@ -825,8 +824,11 @@ ${task.prompt ?? ''}`;
           },
           'Fixed-text delivery accepted by the transport'
         );
+        // Bookkeeping after the outcome is recorded: a streak-store failure
+        // must not turn an accepted delivery into a counted rejection.
+        await this.settleFailureStreak(task.id, true);
       } catch (error) {
-        const streak = await this.recordTaskFailure(task.id);
+        const streak = await this.settleFailureStreak(task.id, false);
         logger.warn(
           { err: error, taskId: task.id, name: task.name, chatId: current.chatId, streak, outcome: 'rejected' },
           'Fixed-text delivery rejected by the transport'
@@ -836,6 +838,21 @@ ${task.prompt ?? ''}`;
       this.activeOutboundDeliveries.delete(task.id);
       this.resolveDrainIfNeeded();
     }
+  }
+
+  /**
+   * Issue #5777: failure-streak bookkeeping for the outbound lane. Never
+   * throws: the transport outcome is already recorded, and a store failure
+   * must not surface as an unhandled rejection from the cron tick.
+   */
+  private async settleFailureStreak(taskId: string, delivered: boolean): Promise<number | undefined> {
+    try {
+      if (!delivered) { return await this.recordTaskFailure(taskId); }
+      await this.clearFailureStreak(taskId);
+    } catch (error) {
+      logger.warn({ err: error, taskId }, 'Failed to update the task failure streak');
+    }
+    return undefined;
   }
 
   /**
