@@ -263,6 +263,14 @@ export {
   // Issue #4648 residual ⑥: restart-surviving failure streaks
   TaskFailureStore,
   type TaskFailureStoreOptions,
+  // Issue #5777: at-most-once fixed-text deliveries per occurrence
+  FixedTextDeliveryStore,
+  formatFixedTextOccurrence,
+  type FixedTextDeliveryRecord,
+  type FixedTextDeliveryState,
+  type FixedTextDeliveryStoreOptions,
+  type ReservationResult,
+  type SettledDeliveryState,
   // Issue #2947: Bot group chat mapping
   BotChatMappingStore,
   makeMappingKey,
