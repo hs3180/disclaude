@@ -105,6 +105,7 @@ function parseScheduleFrontmatter(content: string): {
       case 'model':
       case 'timezone':
       case 'command':
+      case 'text':
       case 'harness':
         // The old line parser exposed every scalar as text. Keep that behavior
         // for supported string fields while letting YAML remove valid comments.
@@ -357,20 +358,27 @@ export class ScheduleFileScanner {
 
       const prompt = content.slice(contentStart).trim();
       const command = frontmatter['command'] as string | undefined;
+      // Issue #5777: fixed-text body delivered through the dedicated outbound
+      // lane. Only an explicitly declared fixed text qualifies; a prompt body
+      // or command is never reinterpreted as fixed text.
+      const text = frontmatter['text'] as string | undefined;
       const harness = frontmatter['harness'] as string | undefined;
       if (harness !== undefined && !harness.trim()) {
         throw new ScheduleFileParseError('invalid-harness', 'harness must be a non-empty named agent runtime.');
       }
-      if (harness && command) {
+      if (harness && (command || text)) {
         throw new ScheduleFileParseError(
           'invalid-harness',
-          'harness applies only to prompt schedules; remove it from command schedules.',
+          'harness applies only to prompt schedules; remove it from command or text schedules.',
         );
       }
-      if ((!prompt && !command) || (prompt && command)) {
+      if (text !== undefined && !text.trim()) {
+        throw new ScheduleFileParseError('invalid-text', 'text must be a non-empty fixed message body.');
+      }
+      if ((!prompt && !command && !text) || (prompt && command) || (text && (prompt || command))) {
         throw new ScheduleFileParseError(
           'prompt-command-conflict',
-          'Define exactly one of a prompt body or the command field.',
+          'Define exactly one of a prompt body, the command field, or the text field.',
         );
       }
       for (const key of ['freshSession', 'skipHistory', 'clearContext']) {
@@ -413,6 +421,7 @@ export class ScheduleFileScanner {
         chatId: frontmatter['chatId'] as string,
         prompt: prompt || undefined,
         command,
+        text: text?.trim() || undefined,
         enabled: (frontmatter['enabled'] as boolean) ?? true,
         clearContext: frontmatter['clearContext'] as boolean | undefined,
         freshSession,
@@ -541,6 +550,9 @@ export class ScheduleFileScanner {
     }
     if (task.command) {
       frontmatter.push(`command: ${JSON.stringify(task.command)}`);
+    }
+    if (task.text) {
+      frontmatter.push(`text: ${JSON.stringify(task.text)}`);
     }
 
     frontmatter.push('---', '');

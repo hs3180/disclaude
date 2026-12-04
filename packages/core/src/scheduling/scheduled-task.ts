@@ -36,6 +36,14 @@ export interface ScheduledTask {
   prompt?: string;
   /** Shell command to execute directly when task triggers (mutually exclusive with prompt). */
   command?: string;
+  /**
+   * Fixed-text outbound body (Issue #5777), mutually exclusive with `prompt`
+   * and `command`. Delivered through the capability-limited dedicated outbound
+   * lane: a direct message-delivery request to the already-authorized
+   * `chatId` — no agent turn, shell, tool or model prompt — so it is not
+   * gated by the busy-chat check that protects in-flight conversations.
+   */
+  text?: string;
   /** Chat ID where task was created (scope) */
   chatId: string;
   /** User ID who created the task */
