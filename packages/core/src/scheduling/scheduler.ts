@@ -432,6 +432,14 @@ export class Scheduler {
   /** Admitted executions keyed by task ID, with their chat ownership. */
   private activeExecutions = new Map<string, string>();
   /**
+   * Issue #5777: in-flight fixed-text deliveries keyed by task ID, with their
+   * chat. This is the bounded dedicated outbound lane: one delivery per task,
+   * never registered in `activeExecutions` / `pendingAgentTurns`, so the
+   * same-task / same-chat ownership and the isChatBusy gate of prompt and
+   * command schedules stay untouched (and vice versa).
+   */
+  private readonly activeOutboundDeliveries = new Map<string, string>();
+  /**
    * Resolves when all running tasks have completed.
    * Created lazily when the first task starts; resolved and cleared when
    * activeExecutions drains to zero. Used by stop() for graceful shutdown
@@ -645,7 +653,7 @@ export class Scheduler {
    * Extracted to avoid duplication between stale-job cleanup and finally block.
    */
   private resolveDrainIfNeeded(): void {
-    if (this.activeExecutions.size === 0 && this._drainResolve) {
+    if (this.activeExecutions.size === 0 && this.activeOutboundDeliveries.size === 0 && this._drainResolve) {
       this._drainResolve();
       this._drainPromise = null;
       this._drainResolve = null;
@@ -738,6 +746,99 @@ ${task.prompt ?? ''}`;
   }
 
   /**
+   * Issue #5777: deliver a fixed-text schedule through the dedicated outbound
+   * lane and report an explicit outcome.
+   *
+   * A fixed-text schedule declares an already-authorized recipient and a fixed
+   * body. It is sent by requesting message delivery directly — no agent turn,
+   * shell, tool or model prompt — so it never interrupts or interleaves with
+   * an in-flight conversation and is NOT subject to the isChatBusy gate or the
+   * scheduled same-chat ownership. The lane is bounded: one in-flight delivery
+   * per task; a duplicate tick is reported, never queued into a second send.
+   *
+   * Outcomes are always logged, never folded into success:
+   * - `unattempted`: admission failed (lane busy, schedule gone, disabled,
+   *   definition changed, or stop requested before the transport call). No
+   *   body was tried.
+   * - `accepted`: the transport resolved. Interface acceptance only — not
+   *   proof of delivery or of the recipient having read it.
+   * - `rejected`: the transport threw. No retry here (#507): a blind retry
+   *   after a slow success would double-deliver.
+   */
+  private async executeFixedTextDelivery(task: ScheduledTask): Promise<void> {
+    if (this.activeOutboundDeliveries.has(task.id)) {
+      logger.info(
+        { taskId: task.id, name: task.name, outcome: 'unattempted', reason: 'delivery-in-progress' },
+        'Fixed-text delivery skipped - previous delivery still in progress'
+      );
+      return;
+    }
+    this.activeOutboundDeliveries.set(task.id, task.chatId);
+    const deliveryGeneration = this.commandStopGeneration;
+    if (!this._drainPromise) {
+      this._drainPromise = new Promise<void>((resolve) => {
+        this._drainResolve = resolve;
+      });
+    }
+    try {
+      // Pre-transport admission: the schedule must still exist, be enabled and
+      // carry the same definition (recipient + body) as the registered job.
+      let current: ScheduledTask | undefined;
+      try {
+        current = await this.scheduleManager.get(task.id);
+      } catch (error) {
+        logger.error(
+          { err: error, taskId: task.id, name: task.name, outcome: 'unattempted', reason: 'schedule-read-failed' },
+          'Fixed-text delivery skipped - failed to re-read the schedule'
+        );
+        return;
+      }
+      if (!current) {
+        logger.info(
+          { taskId: task.id, name: task.name, outcome: 'unattempted', reason: 'schedule-removed' },
+          'Task file no longer exists, removing stale cron job'
+        );
+        this.removeTask(task.id);
+        return;
+      }
+      const skipped = (reason: string): void => {
+        logger.info(
+          { taskId: task.id, name: task.name, outcome: 'unattempted', reason },
+          'Fixed-text delivery skipped before the transport call'
+        );
+      };
+      if (!current.enabled) { skipped('schedule-disabled'); return; }
+      if (current.text !== task.text || current.chatId !== task.chatId) { skipped('definition-changed'); return; }
+      if (!current.chatId || !current.text) { skipped('definition-invalid'); return; }
+      if (deliveryGeneration !== this.commandStopGeneration) { skipped('cancelled-before-send'); return; }
+
+      try {
+        const messageId = await this.callbacks.sendMessage(current.chatId, current.text);
+        await this.clearFailureStreak(task.id);
+        logger.info(
+          {
+            taskId: task.id,
+            name: task.name,
+            chatId: current.chatId,
+            messageId: typeof messageId === 'string' ? messageId : undefined,
+            outcome: 'accepted',
+          },
+          'Fixed-text delivery accepted by the transport'
+        );
+      } catch (error) {
+        const streak = await this.recordTaskFailure(task.id);
+        logger.warn(
+          { err: error, taskId: task.id, name: task.name, chatId: current.chatId, streak, outcome: 'rejected' },
+          'Fixed-text delivery rejected by the transport'
+        );
+      }
+    } finally {
+      this.activeOutboundDeliveries.delete(task.id);
+      this.resolveDrainIfNeeded();
+    }
+  }
+
+  /**
    * Execute a scheduled task.
    * Called by cron job when the schedule triggers.
    *
@@ -771,6 +872,15 @@ ${task.prompt ?? ''}`;
         );
         return;
       }
+    }
+
+    // Issue #5777: a fixed-text schedule is delivered through the dedicated
+    // outbound lane. It creates no agent turn, so the same-chat ownership and
+    // the isChatBusy gate below (which protect in-flight conversations) do not
+    // apply to it; prompt/command schedules keep the unchanged admission rules.
+    if (task.text !== undefined) {
+      await this.executeFixedTextDelivery(task);
+      return;
     }
 
     // Every schedule uses the same policy: one execution per task and chat.

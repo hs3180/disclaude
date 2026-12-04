@@ -1926,6 +1926,169 @@ describe('Scheduler', () => {
     });
   });
 
+  describe('executeTask fixed-text outbound lane (Issue #5777)', () => {
+    const fixedTextTask = (overrides: Partial<ScheduledTask> = {}): ScheduledTask => ({
+      id: 'fixed-1',
+      name: 'Fixed reminder',
+      cron: '* * * * *',
+      chatId: 'oc_busy',
+      text: 'Standup in 10 minutes',
+      enabled: true,
+      createdAt: '2026-01-01T00:00:00Z',
+      ...overrides,
+    });
+
+    function createLaneScheduler(callbacks: SchedulerCallbacks): Scheduler {
+      return new Scheduler({
+        scheduleManager: mockScheduleManager,
+        callbacks,
+        inputMessageRouter: mockRouter,
+        jobFactory: testJobFactory,
+      });
+    }
+
+    it('should deliver the fixed text once while the chat is busy, without routing or consulting the busy gate', async () => {
+      const task = fixedTextTask();
+      vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+      const isChatBusy = vi.fn(() => true);
+      const sendMessage = vi.fn().mockResolvedValue('om_fixed_1');
+      const laneScheduler = createLaneScheduler({ sendMessage, isChatBusy });
+      laneScheduler.addTask(task);
+
+      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+      await vi.waitFor(() => {
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+      }, { timeout: 2000 });
+      await flushPending();
+
+      expect(sendMessage).toHaveBeenCalledWith('oc_busy', 'Standup in 10 minutes');
+      expect(isChatBusy).not.toHaveBeenCalled();
+      expect(mockRouterAsMock.route).not.toHaveBeenCalled();
+      expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
+    });
+
+    it('should not block a prompt schedule of the same chat while a fixed-text delivery is in flight', async () => {
+      let release!: (messageId: string) => void;
+      const fixed = fixedTextTask();
+      // Only the fixed body hangs; the prompt task's start notice resolves.
+      const sendMessage = vi.fn().mockImplementation(
+        (_chatId: string, message: string) => (message === fixed.text
+          ? new Promise<string | void>((resolve) => { release = resolve; })
+          : Promise.resolve(undefined)),
+      );
+      const isChatBusy = vi.fn(() => false);
+      const laneScheduler = createLaneScheduler({ sendMessage, isChatBusy });
+      const promptTask = createTask({ id: 'prompt-1', chatId: 'oc_busy' });
+      vi.mocked(mockScheduleManager.get).mockImplementation(
+        (id: string) => Promise.resolve(id === fixed.id ? fixed : promptTask),
+      );
+      laneScheduler.addTask(fixed);
+      laneScheduler.addTask(promptTask);
+
+      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+      await vi.waitFor(() => {
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+      }, { timeout: 2000 });
+      // The in-flight delivery owns neither the chat nor the prompt task.
+      void laneScheduler.getActiveJobs()[1].job.fireOnTick();
+      await vi.waitFor(() => {
+        expect(mockRouterAsMock.route).toHaveBeenCalledTimes(1);
+      }, { timeout: 2000 });
+
+      release('om_fixed_1');
+      await flushPending();
+      // The prompt task's own start notice uses sendMessage too; the fixed
+      // body itself went out exactly once.
+      expect(sendMessage.mock.calls.filter(([, message]) => message === fixed.text)).toHaveLength(1);
+    });
+
+    it('should report a duplicate tick instead of queueing a second send while a delivery is in flight', async () => {
+      let release!: (messageId: string) => void;
+      const sendMessage = vi.fn().mockImplementation(
+        () => new Promise<string | void>((resolve) => { release = resolve; }),
+      );
+      const task = fixedTextTask();
+      vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+      const laneScheduler = createLaneScheduler({ sendMessage });
+      laneScheduler.addTask(task);
+
+      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+      await vi.waitFor(() => {
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+      }, { timeout: 2000 });
+      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+      await flushPending();
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+
+      release('om_fixed_1');
+      await flushPending();
+      // The lane is free again, so a later tick delivers once more.
+      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+      await vi.waitFor(() => {
+        expect(sendMessage).toHaveBeenCalledTimes(2);
+      }, { timeout: 2000 });
+    });
+
+    it.each([
+      ['definition changed', { text: 'Changed body' }],
+      ['recipient changed', { chatId: 'oc_other' }],
+      ['schedule disabled', { enabled: false }],
+    ])('should leave the body unattempted when %s before the transport call', async (_case, overrides) => {
+      vi.mocked(mockScheduleManager.get).mockResolvedValue(fixedTextTask(overrides));
+      const sendMessage = vi.fn().mockResolvedValue(undefined);
+      const laneScheduler = createLaneScheduler({ sendMessage });
+      laneScheduler.addTask(fixedTextTask());
+
+      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+      await flushPending(8);
+
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(mockRouterAsMock.route).not.toHaveBeenCalled();
+      expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
+    });
+
+    it('should remove the stale cron job without a body attempt when the schedule file is gone', async () => {
+      vi.mocked(mockScheduleManager.get).mockResolvedValue(undefined);
+      const sendMessage = vi.fn().mockResolvedValue(undefined);
+      const laneScheduler = createLaneScheduler({ sendMessage });
+      laneScheduler.addTask(fixedTextTask());
+
+      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+      await vi.waitFor(() => {
+        expect(laneScheduler.getActiveJobs()).toHaveLength(0);
+      }, { timeout: 2000 });
+      expect(sendMessage).not.toHaveBeenCalled();
+    });
+
+    it('should record a rejected transport outcome without retrying or an unhandled rejection', async () => {
+      const task = fixedTextTask();
+      vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+      const sendMessage = vi.fn().mockRejectedValue(new Error('feishu 500'));
+      const failureStore = {
+        recordFailure: vi.fn().mockResolvedValue(1),
+        recordSuccess: vi.fn().mockResolvedValue(undefined),
+        getStreak: vi.fn().mockResolvedValue(0),
+      } as unknown as TaskFailureStore;
+      const laneScheduler = new Scheduler({
+        scheduleManager: mockScheduleManager,
+        callbacks: { sendMessage },
+        inputMessageRouter: mockRouter,
+        jobFactory: testJobFactory,
+        failureStore,
+      });
+      laneScheduler.addTask(task);
+
+      await expectNoUnhandledRejection(async () => {
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await flushPending(8);
+      });
+
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      expect(failureStore.recordFailure).toHaveBeenCalledWith('fixed-1');
+      expect(failureStore.recordSuccess).not.toHaveBeenCalled();
+    });
+  });
+
   describe('executeTask stale job detection (Issue #3929)', () => {
     it('should remove cron job and skip execution when schedule file is deleted', async () => {
       // scheduleManager.get() returns undefined = file no longer exists
