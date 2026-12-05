@@ -830,6 +830,13 @@ ${task.prompt ?? ''}`;
    * - `uncertain`: the lane stopped waiting for the transport (bounded by
    *   `outboundDeliveryTimeoutMs`) without an answer. Never resent; a late
    *   answer is only logged.
+   *
+   * Issue #5777 ⑤: an outcome that leaves the reminder undelivered or unknown
+   * (`rejected`, `uncertain`, or a reservation that could not be persisted)
+   * additionally raises one independent failure alert on the original
+   * occurrence key — a notice about the reminder, never the reminder itself
+   * and never a resend. Pre-transport skips that follow the user's intent
+   * (disabled, removed, definition changed, cancelled by stop) only log.
    */
   private async executeFixedTextDelivery(task: ScheduledTask, scheduledFor: Date): Promise<void> {
     if (this.activeOutboundDeliveries.has(task.id)) {
@@ -890,6 +897,7 @@ ${task.prompt ?? ''}`;
           { taskId: task.id, name: task.name, occurrenceKey, outcome: 'unattempted', reason: 'reservation-persist-failed' },
           'Fixed-text delivery skipped - the occurrence reservation could not be persisted'
         );
+        await this.alertFixedTextOutcome(task, current.chatId, occurrenceKey, 'unattempted', '发生记录写入失败，正文未尝试');
         return;
       }
       if (reservation.kind !== 'reserved') {
@@ -934,6 +942,13 @@ ${task.prompt ?? ''}`;
             },
             'Fixed-text delivery wait timed out - outcome unknown, the occurrence is never resent'
           );
+          await this.alertFixedTextOutcome(
+            task,
+            current.chatId,
+            occurrenceKey,
+            'uncertain',
+            `等待 ${outcome.timeoutMs}ms 后未收到传输应答，投递结果未知`,
+          );
           this.observeLateOutboundAnswer(task, occurrenceKey, transport);
           return;
         }
@@ -955,14 +970,14 @@ ${task.prompt ?? ''}`;
         await this.settleOutboundOccurrence(task.id, occurrenceKey, 'accepted', { messageId: transportMessageId });
         await this.settleFailureStreak(task.id, true);
       } catch (error) {
-        await this.settleOutboundOccurrence(task.id, occurrenceKey, 'rejected', {
-          reason: error instanceof Error ? error.name : 'UnknownError',
-        });
+        const reason = error instanceof Error ? error.name : 'UnknownError';
+        await this.settleOutboundOccurrence(task.id, occurrenceKey, 'rejected', { reason });
         const streak = await this.settleFailureStreak(task.id, false);
         logger.warn(
           { err: error, taskId: task.id, name: task.name, chatId: current.chatId, occurrenceKey, streak, outcome: 'rejected' },
           'Fixed-text delivery rejected by the transport'
         );
+        await this.alertFixedTextOutcome(task, current.chatId, occurrenceKey, 'rejected', `传输拒绝(${reason})`);
       }
     } finally {
       this.activeOutboundDeliveries.delete(task.id);
@@ -1084,6 +1099,48 @@ ${task.prompt ?? ''}`;
         );
       },
     );
+  }
+
+  /**
+   * Issue #5777 ⑤: the independent failure alert for one fixed-text
+   * occurrence, kept on the original occurrence key so it can be matched
+   * with the delivery record. It goes to the schedule's own chat as a notice
+   * ABOUT the reminder — never the reminder body, never a resend — and is
+   * best-effort: the occurrence is already recorded, so a failing or hung
+   * alert transport is logged (bounded by `outboundDeliveryTimeoutMs`) and
+   * never disturbs the record or rejects past the cron tick. This is a
+   * different layer from #5756 (channel refusal diagnostics) and #5775
+   * (REST startup readiness).
+   */
+  private async alertFixedTextOutcome(
+    task: ScheduledTask,
+    chatId: string,
+    occurrenceKey: string,
+    outcome: 'rejected' | 'uncertain' | 'unattempted',
+    detail: string,
+  ): Promise<void> {
+    const icon = outcome === 'rejected' ? '❌' : '⚠️';
+    const message = `${icon} 定时提醒「${task.name}」未送达：原定发生 ${occurrenceKey}，${detail}。该次提醒不会自动重发。`;
+    try {
+      const transport = this.callbacks.sendMessage(chatId, message);
+      const answer = await this.awaitOutboundTransport(transport, this.outboundDeliveryTimeoutMs);
+      logger.info(
+        {
+          taskId: task.id,
+          name: task.name,
+          chatId,
+          occurrenceKey,
+          outcome,
+          alert: answer.kind === 'timed-out' ? 'unconfirmed' : 'accepted',
+        },
+        'Fixed-text failure alert raised on the occurrence key',
+      );
+    } catch (error) {
+      logger.warn(
+        { err: error, taskId: task.id, name: task.name, chatId, occurrenceKey, outcome },
+        'Failed to raise the fixed-text failure alert for the occurrence',
+      );
+    }
   }
 
   /**

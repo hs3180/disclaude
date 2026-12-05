@@ -2105,7 +2105,11 @@ describe('Scheduler', () => {
           void laneScheduler.getActiveJobs()[0].job.fireOnTick();
           await flushPending(8);
         });
-        expect(sendMessage).toHaveBeenCalledTimes(2);
+        // Body, then the independent failure alert on the rejected occurrence's key.
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(3);
+        }, { timeout: 2000 });
+        expect(sendMessage.mock.calls[2][1]).toContain('fixed-1@2026-12-04T22:41+00:00');
         expect(deliveryStore.settle).toHaveBeenLastCalledWith('fixed-1', 'fixed-1@2026-12-04T22:41+00:00', 'rejected', { reason: 'Error' });
       } finally {
         vi.useRealTimers();
@@ -2146,13 +2150,22 @@ describe('Scheduler', () => {
             'fixed-1', 'fixed-1@2026-12-04T22:40+00:00', 'uncertain', { reason: 'transport-timeout' },
           );
         }, { timeout: 2000 });
-        expect(sendMessage).toHaveBeenCalledTimes(1);
+        // The independent failure alert follows on the original occurrence
+        // key (Issue #5777 ⑤) — a notice, distinct from the reminder body.
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(2);
+        }, { timeout: 2000 });
+        expect(sendMessage.mock.calls[1][0]).toBe('oc_busy');
+        expect(sendMessage.mock.calls[1][1]).toContain('fixed-1@2026-12-04T22:40+00:00');
+        expect(sendMessage.mock.calls[1][1]).toContain('不会自动重发');
+        expect(sendMessage.mock.calls[1][1]).not.toBe(task.text);
+        await flushPending(8);
 
         // The lane is free again: the next minute is a new, independent occurrence.
         vi.setSystemTime(new Date('2026-12-04T22:41:00Z'));
         void laneScheduler.getActiveJobs()[0].job.fireOnTick();
         await vi.waitFor(() => {
-          expect(sendMessage).toHaveBeenCalledTimes(2);
+          expect(sendMessage).toHaveBeenCalledTimes(3);
         }, { timeout: 2000 });
         await flushPending(8);
         expect(deliveryStore.settle).toHaveBeenLastCalledWith(
@@ -2163,9 +2176,65 @@ describe('Scheduler', () => {
         // stays `uncertain` (one settle per key) and nothing is resent.
         releaseFirst('om_late_1');
         await flushPending(8);
-        expect(sendMessage).toHaveBeenCalledTimes(2);
+        expect(sendMessage).toHaveBeenCalledTimes(3);
         const settledKeys = vi.mocked(deliveryStore.settle).mock.calls.map(([, key]) => key);
         expect(settledKeys.filter((key) => key === 'fixed-1@2026-12-04T22:40+00:00')).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should raise one independent failure alert on the occurrence key for an uncertain delivery, never a resend of the body', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      try {
+        const task = fixedTextTask({ timezone: 'UTC' });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        // The body hangs forever; the alert answers at once.
+        const sendMessage = vi.fn().mockImplementation(
+          (_chatId: string, message: string) => (message === task.text
+            ? new Promise<string | void>(() => {})
+            : Promise.resolve('om_alert_1')),
+        );
+        const deliveryStore = {
+          reserve: vi.fn().mockResolvedValue({ kind: 'reserved' }),
+          settle: vi.fn().mockResolvedValue(undefined),
+        } as unknown as FixedTextDeliveryStore;
+        const laneScheduler = new Scheduler({
+          scheduleManager: mockScheduleManager,
+          callbacks: { sendMessage },
+          inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory,
+          deliveryStore,
+          outboundDeliveryTimeoutMs: 200,
+        });
+        laneScheduler.addTask(task);
+
+        await expectNoUnhandledRejection(async () => {
+          void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+          await flushPending(8);
+        });
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(2);
+        }, { timeout: 2000 });
+        await flushPending(8);
+
+        const bodyCalls = sendMessage.mock.calls.filter(([, message]) => message === task.text);
+        const alertCalls = sendMessage.mock.calls.filter(([, message]) => message !== task.text);
+        expect(bodyCalls).toHaveLength(1);
+        expect(alertCalls).toHaveLength(1);
+        const [[alertChat, alertText]] = alertCalls;
+        expect(alertChat).toBe('oc_busy');
+        expect(alertText).toContain('⚠️ 定时提醒「Fixed reminder」未送达');
+        expect(alertText).toContain('原定发生 fixed-1@2026-12-04T22:40+00:00');
+        expect(alertText).toContain('投递结果未知');
+        expect(alertText).toContain('该次提醒不会自动重发');
+        // The record is the outcome, not the alert: one settle, `uncertain`.
+        expect(deliveryStore.settle).toHaveBeenCalledTimes(1);
+        expect(deliveryStore.settle).toHaveBeenCalledWith(
+          'fixed-1', 'fixed-1@2026-12-04T22:40+00:00', 'uncertain', { reason: 'transport-timeout' },
+        );
+        expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
       } finally {
         vi.useRealTimers();
       }
@@ -2178,8 +2247,11 @@ describe('Scheduler', () => {
         const task = fixedTextTask({ timezone: 'UTC' });
         vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
         let rejectTransport!: (error: Error) => void;
+        // Only the body hangs; the failure alert (Issue #5777 ⑤) answers at once.
         const sendMessage = vi.fn().mockImplementation(
-          () => new Promise<string | void>((_resolve, reject) => { rejectTransport = reject; }),
+          (_chatId: string, message: string) => (message === task.text
+            ? new Promise<string | void>((_resolve, reject) => { rejectTransport = reject; })
+            : Promise.resolve('om_alert_1')),
         );
         const deliveryStore = {
           reserve: vi.fn().mockResolvedValue({ kind: 'reserved' }),
@@ -2206,7 +2278,9 @@ describe('Scheduler', () => {
         expect(deliveryStore.settle).toHaveBeenLastCalledWith(
           'fixed-1', 'fixed-1@2026-12-04T22:40+00:00', 'uncertain', { reason: 'transport-timeout' },
         );
-        expect(sendMessage).toHaveBeenCalledTimes(1);
+        // The failure alert is the second send; the late rejection adds none.
+        expect(sendMessage).toHaveBeenCalledTimes(2);
+        expect(sendMessage.mock.calls[1][1]).toContain('fixed-1@2026-12-04T22:40+00:00');
       } finally {
         vi.useRealTimers();
       }
@@ -2233,7 +2307,13 @@ describe('Scheduler', () => {
         void laneScheduler.getActiveJobs()[0].job.fireOnTick();
         await flushPending(8);
       });
-      expect(sendMessage).not.toHaveBeenCalled();
+      // No body attempt — the only send is the independent failure alert on
+      // the occurrence key (Issue #5777 ⑤).
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      expect(sendMessage.mock.calls[0][0]).toBe('oc_busy');
+      expect(sendMessage.mock.calls[0][1]).not.toBe(task.text);
+      expect(sendMessage.mock.calls[0][1]).toMatch(/fixed-1@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+      expect(sendMessage.mock.calls[0][1]).toContain('不会自动重发');
       // Nothing was attempted, so there is no outcome to record.
       expect(deliveryStore.settle).not.toHaveBeenCalled();
       expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
@@ -2358,7 +2438,14 @@ describe('Scheduler', () => {
         await flushPending(8);
       });
 
-      expect(sendMessage).toHaveBeenCalledTimes(1);
+      // Body, then the independent failure alert on the occurrence key
+      // (Issue #5777 ⑤); the rejecting transport refuses the alert too —
+      // logged, never surfaced, the record stays `rejected`.
+      expect(sendMessage).toHaveBeenCalledTimes(2);
+      expect(sendMessage.mock.calls[1][0]).toBe('oc_busy');
+      expect(sendMessage.mock.calls[1][1]).toContain('定时提醒「Fixed reminder」未送达');
+      expect(sendMessage.mock.calls[1][1]).toMatch(/fixed-1@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+      expect(sendMessage.mock.calls[1][1]).toContain('传输拒绝(Error)');
       expect(failureStore.recordFailure).toHaveBeenCalledWith('fixed-1');
       expect(failureStore.recordSuccess).not.toHaveBeenCalled();
     });
@@ -2401,7 +2488,11 @@ describe('Scheduler', () => {
           void laneScheduler.getActiveJobs()[0].job.fireOnTick();
           await flushPending(8);
         });
-        expect(sendMessage).toHaveBeenCalledTimes(2);
+        // Body, then the independent failure alert on the rejected occurrence's key.
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(3);
+        }, { timeout: 2000 });
+        expect(sendMessage.mock.calls[2][1]).toContain('fixed-1@2026-12-04T22:41+00:00');
         expect(failureStore.recordFailure).toHaveBeenCalledTimes(1);
         expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
       } finally {
