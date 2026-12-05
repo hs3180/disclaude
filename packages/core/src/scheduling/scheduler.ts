@@ -393,6 +393,15 @@ export interface SchedulerOptions {
    */
   deliveryStore?: FixedTextDeliveryStore;
   /**
+   * Issue #5777: how long the fixed-text outbound lane waits for the
+   * transport to answer before it stops waiting (default
+   * {@link DEFAULT_OUTBOUND_DELIVERY_TIMEOUT_MS}). When the wait expires the
+   * occurrence is recorded `uncertain` — the body may or may not have been
+   * delivered — and is never resent; the lane is released so a hung transport
+   * cannot block later occurrences of the same task until a restart.
+   */
+  outboundDeliveryTimeoutMs?: number;
+  /**
    * Input MessageRouter for routing scheduled tasks as SystemMessage.
    * Issue #3582: Routes through existing agents via AgentPool.
    */
@@ -414,6 +423,23 @@ export interface SchedulerOptions {
  * so a long-lived process never grows the fallback map without bound.
  */
 const OUTBOUND_DELIVERY_MEMORY_LIMIT = 4096;
+
+/**
+ * Issue #5777: default bound on the fixed-text outbound lane's wait for the
+ * transport. A message-delivery request normally answers within seconds; a
+ * minute leaves slow-but-live transports room while keeping a hung one from
+ * pinning the task's lane indefinitely (the abandoned request is not cancelled
+ * and its late answer is only logged — see executeFixedTextDelivery).
+ */
+const DEFAULT_OUTBOUND_DELIVERY_TIMEOUT_MS = 60 * 1000;
+
+/**
+ * Issue #5777: result of the lane's bounded wait on the transport promise.
+ * `timed-out` means the lane stopped waiting — NOT that the transport failed.
+ */
+type OutboundTransportOutcome =
+  | { kind: 'resolved'; messageId: string | void }
+  | { kind: 'timed-out'; timeoutMs: number };
 
 /**
  * Scheduler - Manages cron-based task execution.
@@ -469,6 +495,8 @@ export class Scheduler {
    */
   private readonly outboundDeliveryStates = new Map<string, FixedTextDeliveryState>();
   private readonly deliveryStore?: FixedTextDeliveryStore;
+  /** Issue #5777: bounded wait for one fixed-text transport call. */
+  private readonly outboundDeliveryTimeoutMs: number;
   /**
    * Resolves when all running tasks have completed.
    * Created lazily when the first task starts; resolved and cleared when
@@ -505,6 +533,7 @@ export class Scheduler {
     this.jobFactory = options.jobFactory;
     this.failureStore = options.failureStore;
     this.deliveryStore = options.deliveryStore;
+    this.outboundDeliveryTimeoutMs = options.outboundDeliveryTimeoutMs ?? DEFAULT_OUTBOUND_DELIVERY_TIMEOUT_MS;
     this.commandRunner = options.commandRunner ?? defaultCommandRunner;
     logger.info('Scheduler created');
   }
@@ -798,6 +827,9 @@ ${task.prompt ?? ''}`;
    *   proof of delivery or of the recipient having read it.
    * - `rejected`: the transport threw. No retry here (#507): a blind retry
    *   after a slow success would double-deliver.
+   * - `uncertain`: the lane stopped waiting for the transport (bounded by
+   *   `outboundDeliveryTimeoutMs`) without an answer. Never resent; a late
+   *   answer is only logged.
    */
   private async executeFixedTextDelivery(task: ScheduledTask, scheduledFor: Date): Promise<void> {
     if (this.activeOutboundDeliveries.has(task.id)) {
@@ -881,7 +913,31 @@ ${task.prompt ?? ''}`;
       }
 
       try {
-        const messageId = await this.callbacks.sendMessage(current.chatId, current.text);
+        const transport = this.callbacks.sendMessage(current.chatId, current.text);
+        const outcome = await this.awaitOutboundTransport(transport, this.outboundDeliveryTimeoutMs);
+        if (outcome.kind === 'timed-out') {
+          // The request is still live somewhere downstream: the body may have
+          // been delivered. Record the uncertainty, never resend, and release
+          // the lane so later occurrences are not pinned by a hung transport.
+          await this.settleOutboundOccurrence(task.id, occurrenceKey, 'uncertain', {
+            reason: 'transport-timeout',
+          });
+          logger.warn(
+            {
+              taskId: task.id,
+              name: task.name,
+              chatId: current.chatId,
+              occurrenceKey,
+              timeoutMs: outcome.timeoutMs,
+              outcome: 'uncertain',
+              reason: 'transport-timeout',
+            },
+            'Fixed-text delivery wait timed out - outcome unknown, the occurrence is never resent'
+          );
+          this.observeLateOutboundAnswer(task, occurrenceKey, transport);
+          return;
+        }
+        const { messageId } = outcome;
         const transportMessageId = typeof messageId === 'string' ? messageId : undefined;
         logger.info(
           {
@@ -963,6 +1019,71 @@ ${task.prompt ?? ''}`;
     } catch (error) {
       logger.warn({ err: error, taskId, occurrenceKey }, 'Failed to record the fixed-text delivery outcome');
     }
+  }
+
+  /**
+   * Issue #5777: bound how long the lane waits for one transport call. The
+   * request itself is NOT cancelled when the bound is reached — only the wait
+   * ends; the caller records `uncertain`. A transport rejection propagates
+   * unchanged (the caller's catch records `rejected`).
+   */
+  private async awaitOutboundTransport(
+    transport: Promise<string | void>,
+    timeoutMs: number,
+  ): Promise<OutboundTransportOutcome> {
+    const TIMED_OUT = Symbol('outbound-transport-timeout');
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
+      timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
+    });
+    try {
+      const result = await Promise.race([transport, timeout]);
+      return result === TIMED_OUT
+        ? { kind: 'timed-out', timeoutMs }
+        : { kind: 'resolved', messageId: result };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Issue #5777: once the lane has stopped waiting, a late answer from the
+   * transport is only logged. The occurrence is already recorded `uncertain`
+   * and is neither resent nor re-settled; nothing here throws or escapes.
+   */
+  private observeLateOutboundAnswer(
+    task: ScheduledTask,
+    occurrenceKey: string,
+    transport: Promise<string | void>,
+  ): void {
+    void transport.then(
+      (messageId) => {
+        logger.info(
+          {
+            taskId: task.id,
+            name: task.name,
+            occurrenceKey,
+            messageId: typeof messageId === 'string' ? messageId : undefined,
+            outcome: 'accepted-late',
+            reason: 'answered-after-timeout',
+          },
+          'Fixed-text transport answered after the lane stopped waiting - the recorded state stays uncertain',
+        );
+      },
+      (error: unknown) => {
+        logger.warn(
+          {
+            err: error,
+            taskId: task.id,
+            name: task.name,
+            occurrenceKey,
+            outcome: 'rejected-late',
+            reason: 'answered-after-timeout',
+          },
+          'Fixed-text transport failed after the lane stopped waiting - the recorded state stays uncertain',
+        );
+      },
+    );
   }
 
   /**

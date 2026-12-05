@@ -2112,6 +2112,106 @@ describe('Scheduler', () => {
       }
     });
 
+    it('should stop waiting on a hung transport, record uncertain, release the lane and never resend the occurrence', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      try {
+        const task = fixedTextTask({ timezone: 'UTC' });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        // The first call hangs until the test releases it; later calls answer.
+        let releaseFirst!: (messageId: string | void) => void;
+        let calls = 0;
+        const sendMessage = vi.fn().mockImplementation(
+          () => (++calls === 1
+            ? new Promise<string | void>((resolve) => { releaseFirst = resolve; })
+            : Promise.resolve('om_fixed_2')),
+        );
+        const deliveryStore = {
+          reserve: vi.fn().mockResolvedValue({ kind: 'reserved' }),
+          settle: vi.fn().mockResolvedValue(undefined),
+        } as unknown as FixedTextDeliveryStore;
+        const laneScheduler = new Scheduler({
+          scheduleManager: mockScheduleManager,
+          callbacks: { sendMessage },
+          inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory,
+          deliveryStore,
+          outboundDeliveryTimeoutMs: 200,
+        });
+        laneScheduler.addTask(task);
+
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(deliveryStore.settle).toHaveBeenCalledWith(
+            'fixed-1', 'fixed-1@2026-12-04T22:40+00:00', 'uncertain', { reason: 'transport-timeout' },
+          );
+        }, { timeout: 2000 });
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+
+        // The lane is free again: the next minute is a new, independent occurrence.
+        vi.setSystemTime(new Date('2026-12-04T22:41:00Z'));
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(2);
+        }, { timeout: 2000 });
+        await flushPending(8);
+        expect(deliveryStore.settle).toHaveBeenLastCalledWith(
+          'fixed-1', 'fixed-1@2026-12-04T22:41+00:00', 'accepted', { messageId: 'om_fixed_2' },
+        );
+
+        // A late answer for the timed-out occurrence only logs: the record
+        // stays `uncertain` (one settle per key) and nothing is resent.
+        releaseFirst('om_late_1');
+        await flushPending(8);
+        expect(sendMessage).toHaveBeenCalledTimes(2);
+        const settledKeys = vi.mocked(deliveryStore.settle).mock.calls.map(([, key]) => key);
+        expect(settledKeys.filter((key) => key === 'fixed-1@2026-12-04T22:40+00:00')).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should surface no unhandled rejection when the timed-out transport fails late', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      try {
+        const task = fixedTextTask({ timezone: 'UTC' });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        let rejectTransport!: (error: Error) => void;
+        const sendMessage = vi.fn().mockImplementation(
+          () => new Promise<string | void>((_resolve, reject) => { rejectTransport = reject; }),
+        );
+        const deliveryStore = {
+          reserve: vi.fn().mockResolvedValue({ kind: 'reserved' }),
+          settle: vi.fn().mockResolvedValue(undefined),
+        } as unknown as FixedTextDeliveryStore;
+        const laneScheduler = new Scheduler({
+          scheduleManager: mockScheduleManager,
+          callbacks: { sendMessage },
+          inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory,
+          deliveryStore,
+          outboundDeliveryTimeoutMs: 200,
+        });
+        laneScheduler.addTask(task);
+
+        await expectNoUnhandledRejection(async () => {
+          void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+          await vi.waitFor(() => {
+            expect(deliveryStore.settle).toHaveBeenCalledTimes(1);
+          }, { timeout: 2000 });
+          rejectTransport(new Error('transport died after the wait ended'));
+          await flushPending(8);
+        });
+        expect(deliveryStore.settle).toHaveBeenLastCalledWith(
+          'fixed-1', 'fixed-1@2026-12-04T22:40+00:00', 'uncertain', { reason: 'transport-timeout' },
+        );
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('should leave the body unattempted when the occurrence reservation cannot be persisted', async () => {
       const task = fixedTextTask();
       vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
