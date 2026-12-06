@@ -4294,6 +4294,132 @@ describe('ChatAgent (service)', () => {
       } finally { finish(); agent.dispose(); }
     });
 
+    // Issue #5779: an early iterator failure settles each affected request
+    // with its own notice; the delivery attempt/result of every notice must
+    // carry that request's lifecycle correlation, not the active run's.
+    const deliveryRecords = (agent: ChatAgent): any[] =>
+      (agent as any).logger.info.mock.calls.map(([fields]: any[]) => fields)
+        .filter((fields: any) => fields.event === 'delivery_attempt' || fields.event === 'delivery_final');
+    const noticeMessageId = (content: unknown): string => /消息 ID: (\S+)/.exec(String(content))![1];
+
+    it('correlates each interrupted request failure notice delivery with its own run (#5779)', async () => {
+      const callbacks = createMockCallbacks();
+      const agent = new ChatAgent({ chatId: 'delivery-correlation', callbacks, apiKey: 'key', model: 'model' });
+      let finish!: () => void;
+      const ready = new Promise<void>(resolve => { finish = resolve; });
+      async function* events() {
+        await ready;
+        yield { parsed: { type: 'text', content: 'Partial evidence' } };
+        yield { parsed: { type: 'tool_use', content: 'Operation may already have happened' } };
+        throw new Error('Connection closed mid-operation');
+      }
+      const create = vi.fn(() => ({ handle: { close: vi.fn(), cancel: vi.fn(), sessionId: 'delivery-correlation-session' }, iterator: events() }));
+      (agent as any).createQueryStream = create;
+      // Mixed channel outcomes: the active and the last queued notice are
+      // accepted with distinct platform receipts; the middle one fails in transport.
+      callbacks.sendMessage.mockImplementation((_chat: string, content: string) => {
+        if (content.includes('消息 ID: queued-a')) { return Promise.reject(new Error('socket hang up')); }
+        return Promise.resolve(`receipt:${content.includes('消息 ID:') ? noticeMessageId(content) : 'partial'}`);
+      });
+      const requests = [
+        { messageId: 'original', threadRootId: 'first-thread' },
+        { messageId: 'queued-a', threadRootId: 'second-thread' },
+        { messageId: 'queued-b', threadRootId: 'third-thread' },
+      ];
+      try {
+        for (const { messageId, threadRootId } of requests) {
+          await agent.processMessage({ chatId: 'delivery-correlation', payload: messageId, messageId, threadRootId });
+        }
+        const settled = requests.map(({ messageId }) => expect(agent.turnCompleteFor(messageId)).rejects.toThrow());
+        finish();
+        await Promise.all(settled);
+        await vi.waitFor(() => expect((agent as any).restartManager.shouldRestart).toHaveBeenCalled());
+        const notices = callbacks.sendMessage.mock.calls.filter(([, content]) => String(content).includes('本次请求中断'));
+        expect(notices.map(call => [call[2], noticeMessageId(call[1])])).toEqual([
+          ['first-thread', 'original'], ['second-thread', 'queued-a'], ['third-thread', 'queued-b'],
+        ]);
+        const outcomes = (agent as any).logger.warn.mock.calls.filter(([fields]: any[]) => fields.state === 'interrupted');
+        expect(outcomes.map(([fields]: any[]) => fields.sourceMessageId)).toEqual(['original', 'queued-a', 'queued-b']);
+        expect(new Set(outcomes.map(([fields]: any[]) => fields.runId)).size).toBe(3);
+        expect(outcomes.map(([fields]: any[]) => fields.user_visible)).toEqual([true, false, true]);
+        let records: any[] = [];
+        await vi.waitFor(() => {
+          records = deliveryRecords(agent);
+          expect(records.filter(fields => fields.event === 'delivery_final' && fields.sourceMessageId === 'queued-b')).toHaveLength(1);
+        });
+        // Every record logged under a request's run belongs to that request,
+        // and every request's delivery records are under its own run.
+        for (const [fields] of outcomes) {
+          const own = records.filter(record => record.sourceMessageId === fields.sourceMessageId);
+          expect(own.map(record => record.runId)).toEqual(fields.sourceMessageId === 'original'
+            ? Array.from({ length: 4 }, () => fields.runId) : [fields.runId, fields.runId]);
+          expect(own.every(record => record.traceId === fields.traceId)).toBe(true);
+        }
+        expect(records.filter(record => record.event === 'delivery_attempt').map(record => record.sourceMessageId))
+          .toEqual(['original', 'original', 'queued-a', 'queued-b']);
+        // Accepted transport results and the rejected one stay separate per request.
+        expect(records.filter(record => record.event === 'delivery_final').map(record =>
+          [record.sourceMessageId, record.state, record.messageId, record.errorCategory ?? null, record.attempt, record.user_visible]))
+          .toEqual([
+            ['original', 'final', 'receipt:partial', null, 1, true],
+            ['original', 'final', 'receipt:original', null, 1, true],
+            ['queued-a', 'delivery_failed', undefined, 'transport', 1, false],
+            // The transport failure only counted once; the circuit stayed closed
+            // and the next accepted send reset it (delivery-circuit isolation).
+            ['queued-b', 'final', 'receipt:queued-b', null, 2, true],
+          ]);
+        expect((agent as any).sendCircuitOpen).toBe(false);
+        expect((agent as any).sendCircuitBacklog).toEqual([]);
+        expect((agent as any).consecutiveSendFailures).toBe(0);
+        expect((agent as any).logger.error.mock.calls.some(([, message]: any[]) => String(message).includes('circuit OPENED'))).toBe(false);
+        // Terminal settlement and generation guards: one query, no replay.
+        expect(create).toHaveBeenCalledTimes(1);
+        expect((agent as any).restartManager.recordSuccess).not.toHaveBeenCalled();
+      } finally { finish(); agent.dispose(); }
+    });
+
+    it('keeps a single interrupted request failure notice delivery under its own run (#5779 control)', async () => {
+      const callbacks = createMockCallbacks();
+      callbacks.sendMessage.mockImplementation((_chat: string, content: string) =>
+        Promise.resolve(`receipt:${content.includes('消息 ID:') ? noticeMessageId(content) : 'partial'}`));
+      const agent = new ChatAgent({ chatId: 'delivery-control', callbacks, apiKey: 'key', model: 'model' });
+      let finish!: () => void;
+      const ready = new Promise<void>(resolve => { finish = resolve; });
+      async function* events() {
+        await ready;
+        yield { parsed: { type: 'text', content: 'Partial evidence' } };
+        yield { parsed: { type: 'tool_use', content: 'Operation may already have happened' } };
+        throw new Error('Connection closed mid-operation');
+      }
+      const create = vi.fn(() => ({ handle: { close: vi.fn(), cancel: vi.fn(), sessionId: 'delivery-control-session' }, iterator: events() }));
+      (agent as any).createQueryStream = create;
+      try {
+        await agent.processMessage({ chatId: 'delivery-control', payload: 'only', messageId: 'only', threadRootId: 'only-thread' });
+        const settled = expect(agent.turnCompleteFor('only')).rejects.toThrow();
+        finish();
+        await settled;
+        await vi.waitFor(() => expect((agent as any).restartManager.shouldRestart).toHaveBeenCalled());
+        expect(callbacks.sendMessage.mock.calls.filter(([, content]) => String(content).includes('本次请求中断')))
+          .toEqual([['delivery-control', expect.stringContaining('消息 ID: only'), 'only-thread']]);
+        const [outcome] = (agent as any).logger.warn.mock.calls.map(([fields]: any[]) => fields)
+          .filter((fields: any) => fields.event === 'agent_turn' && fields.sourceMessageId === 'only');
+        expect(outcome.interruptionCause).toBe('iterator_error');
+        let records: any[] = [];
+        await vi.waitFor(() => {
+          records = deliveryRecords(agent);
+          expect(records.filter(fields => fields.event === 'delivery_final')).toHaveLength(2);
+        });
+        expect(records).toHaveLength(4);
+        expect(records.map(record => [record.event, record.sourceMessageId, record.runId])).toEqual([
+          ['delivery_attempt', 'only', outcome.runId], ['delivery_final', 'only', outcome.runId],
+          ['delivery_attempt', 'only', outcome.runId], ['delivery_final', 'only', outcome.runId],
+        ]);
+        expect(records.map(record => record.messageId ?? record.state).sort())
+          .toEqual(['receipt:only', 'receipt:partial', 'started', 'started']);
+        expect(create).toHaveBeenCalledTimes(1);
+      } finally { finish(); agent.dispose(); }
+    });
+
     it.each([false, true])('settles a provider-declared error-only stream once with its real failure (progress=%s)', async progress => {
       const callbacks = createMockCallbacks();
       const agent = new ChatAgent({ chatId: 'codex-ack-loss', callbacks, apiKey: 'key', model: 'model' });

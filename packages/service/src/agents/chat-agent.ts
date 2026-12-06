@@ -2334,8 +2334,12 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
     content: string,
     threadRoot?: string,
     receipt?: (messageId: string | undefined) => void,
+    lifecycleContext?: NonNullable<StreamingUserMessage['correlation']>,
   ): Promise<boolean> {
-    const context = this.activeLifecycleContext ?? {
+    // Issue #5779: a per-request notice (early iterator failure settlement)
+    // must log its delivery attempt/result under that request's lifecycle
+    // correlation, not under whichever run happens to be active.
+    const context = lifecycleContext ?? this.activeLifecycleContext ?? {
       traceId: `${chatId}:unknown`,
       runId: crypto.randomUUID(),
       sourceMessageId: 'unknown',
@@ -3027,7 +3031,7 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
         // #4914 (T-088): a startup/stream failure naming the selected model
         // (not found / no access) adds the native config entry inline.
         const notice = `${prefix}${sideEffects}\n${guidance}${this.agentConfigHint(chatId, error.message)}\n${this.formatFailureDiagnostic(failure)}`;
-        const delivered = await this.deliverUserVisible(chatId, notice, anchor ?? undefined);
+        const delivered = await this.deliverUserVisible(chatId, notice, anchor ?? undefined, undefined, context);
         this.logger.warn({ ...failure, event: 'agent_turn',
           state: startupCategory ? 'failed' : 'interrupted',
           interruptionCause: iteratorError ? 'iterator_error' : 'iterator_ended',
