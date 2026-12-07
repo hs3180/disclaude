@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { FeishuPrivateWorkflows, isPrivateWorkflowRequest } from './private-workflows.js';
 
 const dirs: string[] = [];
@@ -66,7 +68,7 @@ describe('agent-defined private workflows', () => {
       // card re-asserts its real terminal status instead of reading expired.
       expect(await s.workflows.submit(callback)).toBe(true);
       expect(s.update).toHaveBeenLastCalledWith('card', expect.objectContaining({
-        body: { elements: [{ tag: 'markdown', content: '本次鉴权操作已完成。' }] },
+        body: { elements: [{ tag: 'markdown', content: '私密输入已提交，本次关联操作已完成。' }] },
       }));
       expect(JSON.stringify(s.send.mock.calls)).not.toContain('synthetic-private-value');
       expect(JSON.stringify(s.send.mock.calls)).not.toContain(s.output);
@@ -190,10 +192,64 @@ describe('agent-defined private workflows', () => {
       // The one-shot still finalized, so a replay re-asserts success — not expired.
       expect(await s.workflows.submit(s.callback())).toBe(true);
       expect(s.update).toHaveBeenLastCalledWith('card', expect.objectContaining({
-        body: { elements: [{ tag: 'markdown', content: '本次鉴权操作已完成。' }] },
+        body: { elements: [{ tag: 'markdown', content: '私密输入已提交，本次关联操作已完成。' }] },
       }));
     } finally {
       s.workflows.revoke();
+    }
+  });
+
+  it('reports a post-verification business failure as an unfinished operation, not an auth failure (#5784)', async () => {
+    const s = setup();
+    // Synthetic consumer: the credential check succeeds (HTTP 200 ok:true),
+    // the following business request times out and the consumer exits
+    // nonzero. The private input was consumed and accepted; the associated
+    // operation still failed.
+    let verifications = 0;
+    const server = createServer((req, res) => {
+      if (req.url === '/verify') {
+        verifications += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+      }
+      // /business never answers; the consumer gives up on its own deadline.
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    s.request.workflow.args = ['-e', `
+      let v='';process.stdin.on('data',c=>v+=c);process.stdin.on('end',async()=>{
+        const base='http://127.0.0.1:'+process.argv[1];
+        const verified=await (await fetch(base+'/verify',{method:'POST',body:v})).json();
+        if(!verified.ok){process.exit(4);}
+        try{await fetch(base+'/business',{method:'POST',body:v,signal:AbortSignal.timeout(500)});process.exit(5);}
+        catch(error){process.stderr.write(String(error?.name));process.exit(2);}
+      });`, String(port)];
+    try {
+      await s.workflows.request(s.request);
+      expect(await s.workflows.submit(s.callback())).toBe(true);
+      const failedText = '私密输入已提交，本次关联操作未成功完成，请查看后续处理结果。';
+      // Card and chat notification share the neutral terminal status: no auth
+      // failure, no invitation to submit the credential again.
+      expect(s.update).toHaveBeenLastCalledWith('card', expect.objectContaining({
+        body: { elements: [{ tag: 'markdown', content: failedText }] },
+      }));
+      expect(s.send).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'text', text: failedText }));
+      expect(failedText).not.toMatch(/鉴权/);
+      expect(failedText).not.toMatch(/重新发起|重新提交/);
+      // The one-shot is consumed: a replay re-asserts the same terminal status
+      // and the consumer does not run again.
+      expect(await s.workflows.submit(s.callback())).toBe(true);
+      expect(s.update).toHaveBeenCalledTimes(2);
+      expect(verifications).toBe(1);
+      // Private boundary: no input value, request header or consumer output
+      // reaches the card or the chat.
+      const surfaced = JSON.stringify([s.update.mock.calls, s.send.mock.calls]);
+      expect(surfaced).not.toContain('synthetic-private-value');
+      expect(surfaced).not.toContain('TimeoutError');
+    } finally {
+      s.workflows.revoke();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
     }
   });
 });
