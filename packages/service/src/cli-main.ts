@@ -118,6 +118,66 @@ export function publishChannelApiEnvironment(
   }
 }
 
+/**
+ * Issue #5775: lifecycle constraint for every entry that can start an agent.
+ *
+ * `BaseAgent.createSdkOptions()` → `buildSdkEnv()` snapshots `process.env` once
+ * per SDK query. A query created before this process published its real REST
+ * address keeps that incomplete environment for its whole lifetime: explicit
+ * channel-CLI deliveries from the session fail before any request, while auto
+ * replies still go out, so the breakage is silent to the user. Channels must
+ * therefore not accept inbound work until the bound address and the matching
+ * token of *this* service are published; startup fails loudly instead of
+ * creating broken sessions. Never logs either value.
+ */
+export function assertChannelApiEnvironmentPublished(
+  expectedToken: string | undefined,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  if (!env.DISCLAUDE_API_BASE_URL) {
+    throw new Error(
+      'Refusing to start channels before this service published its REST address (#5775)'
+    );
+  }
+  // publishChannelApiEnvironment() deletes the variable when no token is in
+  // use, so "no token configured" means "no token published" — a value left
+  // by a parent process or an earlier publish is not this service's credential.
+  const published = env.DISCLAUDE_API_TOKEN;
+  const matches = expectedToken ? published === expectedToken : published === undefined;
+  if (!matches) {
+    throw new Error(
+      'Refusing to start channels: the published REST authorization does not match this service (#5775)'
+    );
+  }
+}
+
+/**
+ * The startup order of `main()` as one named sequence (#5775):
+ *   publishRest → assertPublished → startChannels → startScheduler.
+ *
+ * `main()` passes its real phases; startup-sequence.test.ts passes controlled
+ * stand-ins to pin the lifecycle constraint without a channel, model or
+ * credential. A failing `assertPublished` aborts startup before any channel
+ * or scheduler accepts work.
+ */
+export interface StartupSequence {
+  /** Listen on the real (possibly dynamic) REST port and publish it for managed children. */
+  publishRest: () => Promise<void>;
+  /** Refuse to continue unless what was published is this service's own context. */
+  assertPublished: () => void;
+  /** Start accepting inbound work; this is where the first SDK query can be created. */
+  startChannels: () => Promise<void>;
+  /** Enable deferred callbacks only now: they may spawn the channel CLI (#4870). */
+  startScheduler: () => Promise<void>;
+}
+
+export async function runStartupSequence(sequence: StartupSequence): Promise<void> {
+  await sequence.publishRest();
+  sequence.assertPublished();
+  await sequence.startChannels();
+  await sequence.startScheduler();
+}
+
 export function parseArgs(args: string[]): CliOptions {
   const options: CliOptions = { command: 'help', apiPort: 0 };
 
@@ -1017,115 +1077,6 @@ export async function main(): Promise<void> {
     // Start DisclaudeService
     await service.start({ deferScheduler: true });
 
-    // Start all registered channels via ChannelLifecycleManager (Issue #1594 Phase 2)
-    await wechatRuntime?.start();
-    try {
-      await lifecycleManager.startAll();
-    } catch (error) {
-      if (!wechatRuntime) {
-        throw error;
-      }
-      logger.warn('No connected channel; WeChat registration remains available');
-    }
-
-    // #5519: autostart can outrun DNS (launchd boots before the network
-    // stack answers). startAll() is deliberately non-blocking, so wait —
-    // bounded, cancellable, observable — for DNS and the first real Feishu
-    // handshake before the startup sequence reports the channel available.
-    // After the bound the wait gives up and the channel is reported with its
-    // real state; the connection manager keeps retrying in the background,
-    // so the connection still completes once the network recovers.
-    const feishuStartupChannel = channelManager.get('feishu') as
-      | { status?: string; getConnectionHealth?: () => { state: string; healthy: boolean } }
-      | undefined;
-    if (feishuStartupChannel?.status === 'running' && feishuStartupChannel.getConnectionHealth) {
-      const readiness = await waitForStartupReadiness({
-        host: 'open.feishu.cn',
-        signal: startupReadinessAbort.signal,
-        isConnectionReady: () => feishuStartupChannel.getConnectionHealth?.().healthy === true,
-      });
-      if (!readiness.ready) {
-        logger.warn(
-          {
-            dnsReady: readiness.dnsReady,
-            attempts: readiness.attempts,
-            lastErrorCode: readiness.lastErrorCode,
-            connectionState: feishuStartupChannel.getConnectionHealth().state,
-          },
-          'Feishu connection not ready within the startup bound; reporting unavailable and letting background retries finish it (#5519)'
-        );
-      }
-    }
-
-    // Channels are ready: report prior-process interruptions even if the
-    // user sends no further message. Failed delivery stays pending for that
-    // session's next available path; startup never replays model inputs.
-    await turnRecovery.deliverPendingNotifications(
-      async (chatId, content, threadRootId) => {
-        const channel = channelManager.resolveChannelForChatId(chatId);
-        if (!channel) {
-          throw new Error('No available channel for interrupted request');
-        }
-        return await channel.sendMessage({
-          chatId,
-          type: 'text',
-          text: content,
-          threadId: threadRootId,
-          threadRootId,
-        });
-      },
-      { timeoutMs: 3_000 }
-    );
-
-    // Log startup info
-    for (const { type, config } of channelEntries) {
-      if (type === 'wechat') {
-        continue;
-      } // Registration is available even with no accounts.
-      const channel = service.getChannel(String(config.id ?? type));
-      if (channel?.status !== 'running') {
-        logger.warn(
-          { type, channelId: channel?.id, status: channel?.status },
-          'Channel unavailable; other channels continue serving'
-        );
-        continue;
-      }
-      // #5519: only a channel with a live connection is reported as
-      // available; a still-waiting Feishu channel reports its real state.
-      const connectionHealth = (
-        channel as { getConnectionHealth?: () => { state: string; healthy: boolean } }
-      ).getConnectionHealth?.();
-      if (connectionHealth && !connectionHealth.healthy) {
-        logger.warn(
-          { type, channelId: channel.id, connectionState: connectionHealth.state },
-          'Channel started but its connection is not ready; messages queue until it connects (#5519)'
-        );
-        continue;
-      }
-      logger.info({ type }, `${type.charAt(0).toUpperCase() + type.slice(1)} Channel started`);
-      if (type === 'rest') {
-        const restConf = config as { port: number; host: string };
-        console.log(`REST Channel started on http://${restConf.host}:${restConf.port}`);
-      }
-    }
-
-    logger.info(
-      { channels: channelManager.getStatusInfo() },
-      'disclaude service started successfully'
-    );
-    if (restEntry) {
-      const restConf = restEntry.config as { port: number; host: string };
-      console.log(`disclaude service started on http://${restConf.host}:${restConf.port}`);
-    } else {
-      console.log(
-        `disclaude service started (${
-          service
-            .getChannels()
-            .map((channel) => channel.id)
-            .join(', ') || 'no channels'
-        })`
-      );
-    }
 
     // The internal HTTP API is always enabled. Port 0 is the safe default so
     // concurrent instances never contend for a historical fixed port.
@@ -1300,34 +1251,174 @@ export async function main(): Promise<void> {
       // echoes of their own user-identity sends.
       httpApiServer.setSelfSentRegistrar((messageId, channelName) => messageLogger.registerSelfSent(messageId, channelName));
 
-      await httpApiServer.start();
-      const address = httpApiServer.getAddress();
-      const actualPort = address?.port ?? options.apiPort;
-      const baseUrl = `http://127.0.0.1:${actualPort}`;
-      // Keep in-process managed clients on the address actually bound by the
-      // server. A configured port of 0 is not a usable client address.
-      publishChannelApiEnvironment(baseUrl, options.apiToken);
-      // Cron callbacks may spawn channel CLI immediately. Never enable them
-      // before the listening server's real (possibly dynamic) address exists.
-      await service.startDeferredScheduler();
-      console.log(`HTTP API server started on ${baseUrl}`);
-
-      // Issue #4031: Subscribe InternalEventBus to HttpApiServer SSE broadcast.
-      // When a topic group message arrives in Feishu, the event bus carries the
-      // TopicGroupMessageEvent. Here we bridge it to the SSE stream so local
-      // apps connected to GET /api/topic-stream receive real-time notifications.
-      const unsubTopic = eventBus.on('feishu.topic.message', (evt) => {
-        httpApiServer?.broadcastTopicEvent(evt);
-      });
-
-      // Clean up subscription on process shutdown to avoid dangling handlers
-      const shutdownHttpApi = async (): Promise<void> => {
-        unsubTopic();
-        await httpApiServer?.stop();
-      };
-      process.on('SIGTERM', () => void shutdownHttpApi());
-      process.on('SIGINT', () => void shutdownHttpApi());
     }
+
+    // Issue #5775: the startup order is the lifecycle constraint. Everything
+    // that can start an agent (channels) and every deferred callback source
+    // (scheduler) only starts after the listening server published its real REST
+    // address and this service's matching authorization — `BaseAgent.createSdkOptions()`
+    // → `buildSdkEnv()` snapshots process.env once per SDK query, so a query
+    // started earlier keeps an incomplete environment for its whole lifetime
+    // (explicit deliveries fail before any request while auto replies still go
+    // out). runStartupSequence() names the order so a test can pin it with
+    // controlled stand-ins.
+    await runStartupSequence({
+      publishRest: async () => {
+        if (options.apiPort === undefined) {
+          return;
+        }
+        const server = httpApiServer;
+        if (!server) {
+          throw new Error('Internal HTTP API server was not created (#5775)');
+        }
+          await server.start();
+          const address = server.getAddress();
+          const actualPort = address?.port ?? options.apiPort;
+          const baseUrl = `http://127.0.0.1:${actualPort}`;
+          // Keep in-process managed clients on the address actually bound by the
+          // server. A configured port of 0 is not a usable client address.
+          publishChannelApiEnvironment(baseUrl, options.apiToken);
+          console.log(`HTTP API server started on ${baseUrl}`);
+    
+          // Issue #4031: Subscribe InternalEventBus to HttpApiServer SSE broadcast.
+          // When a topic group message arrives in Feishu, the event bus carries the
+          // TopicGroupMessageEvent. Here we bridge it to the SSE stream so local
+          // apps connected to GET /api/topic-stream receive real-time notifications.
+          const unsubTopic = eventBus.on('feishu.topic.message', (evt) => {
+            httpApiServer?.broadcastTopicEvent(evt);
+          });
+    
+          // Clean up subscription on process shutdown to avoid dangling handlers
+          const shutdownHttpApi = async (): Promise<void> => {
+            unsubTopic();
+            await httpApiServer?.stop();
+          };
+          process.on('SIGTERM', () => void shutdownHttpApi());
+          process.on('SIGINT', () => void shutdownHttpApi());
+      },
+      assertPublished: () => {
+        if (options.apiPort !== undefined) {
+          assertChannelApiEnvironmentPublished(options.apiToken);
+        }
+      },
+      startChannels: async () => {
+        // Start all registered channels via ChannelLifecycleManager (Issue #1594 Phase 2)
+        await wechatRuntime?.start();
+        try {
+          await lifecycleManager.startAll();
+        } catch (error) {
+          if (!wechatRuntime) {
+            throw error;
+          }
+          logger.warn('No connected channel; WeChat registration remains available');
+        }
+    
+        // #5519: autostart can outrun DNS (launchd boots before the network
+        // stack answers). startAll() is deliberately non-blocking, so wait —
+        // bounded, cancellable, observable — for DNS and the first real Feishu
+        // handshake before the startup sequence reports the channel available.
+        // After the bound the wait gives up and the channel is reported with its
+        // real state; the connection manager keeps retrying in the background,
+        // so the connection still completes once the network recovers.
+        const feishuStartupChannel = channelManager.get('feishu') as
+          | { status?: string; getConnectionHealth?: () => { state: string; healthy: boolean } }
+          | undefined;
+        if (feishuStartupChannel?.status === 'running' && feishuStartupChannel.getConnectionHealth) {
+          const readiness = await waitForStartupReadiness({
+            host: 'open.feishu.cn',
+            signal: startupReadinessAbort.signal,
+            isConnectionReady: () => feishuStartupChannel.getConnectionHealth?.().healthy === true,
+          });
+          if (!readiness.ready) {
+            logger.warn(
+              {
+                dnsReady: readiness.dnsReady,
+                attempts: readiness.attempts,
+                lastErrorCode: readiness.lastErrorCode,
+                connectionState: feishuStartupChannel.getConnectionHealth().state,
+              },
+              'Feishu connection not ready within the startup bound; reporting unavailable and letting background retries finish it (#5519)'
+            );
+          }
+        }
+    
+        // Channels are ready: report prior-process interruptions even if the
+        // user sends no further message. Failed delivery stays pending for that
+        // session's next available path; startup never replays model inputs.
+        await turnRecovery.deliverPendingNotifications(
+          async (chatId, content, threadRootId) => {
+            const channel = channelManager.resolveChannelForChatId(chatId);
+            if (!channel) {
+              throw new Error('No available channel for interrupted request');
+            }
+            return await channel.sendMessage({
+              chatId,
+              type: 'text',
+              text: content,
+              threadId: threadRootId,
+              threadRootId,
+            });
+          },
+          { timeoutMs: 3_000 }
+        );
+    
+        // Log startup info
+        for (const { type, config } of channelEntries) {
+          if (type === 'wechat') {
+            continue;
+          } // Registration is available even with no accounts.
+          const channel = service.getChannel(String(config.id ?? type));
+          if (channel?.status !== 'running') {
+            logger.warn(
+              { type, channelId: channel?.id, status: channel?.status },
+              'Channel unavailable; other channels continue serving'
+            );
+            continue;
+          }
+          // #5519: only a channel with a live connection is reported as
+          // available; a still-waiting Feishu channel reports its real state.
+          const connectionHealth = (
+            channel as { getConnectionHealth?: () => { state: string; healthy: boolean } }
+          ).getConnectionHealth?.();
+          if (connectionHealth && !connectionHealth.healthy) {
+            logger.warn(
+              { type, channelId: channel.id, connectionState: connectionHealth.state },
+              'Channel started but its connection is not ready; messages queue until it connects (#5519)'
+            );
+            continue;
+          }
+          logger.info({ type }, `${type.charAt(0).toUpperCase() + type.slice(1)} Channel started`);
+          if (type === 'rest') {
+            const restConf = config as { port: number; host: string };
+            console.log(`REST Channel started on http://${restConf.host}:${restConf.port}`);
+          }
+        }
+    
+        logger.info(
+          { channels: channelManager.getStatusInfo() },
+          'disclaude service started successfully'
+        );
+        if (restEntry) {
+          const restConf = restEntry.config as { port: number; host: string };
+          console.log(`disclaude service started on http://${restConf.host}:${restConf.port}`);
+        } else {
+          console.log(
+            `disclaude service started (${
+              service
+                .getChannels()
+                .map((channel) => channel.id)
+                .join(', ') || 'no channels'
+            })`
+          );
+        }
+      },
+      startScheduler: async () => {
+        // Cron callbacks may spawn channel CLI immediately. Never enable them
+        // before the listening server's real (possibly dynamic) address exists
+        // (#4870) — and after channels are up so a first callback can deliver.
+        await service.startDeferredScheduler();
+      },
+    });
   } catch (error) {
     await wechatRuntime?.stop().catch(() => {});
     await httpApiServer?.stop().catch(() => {});
