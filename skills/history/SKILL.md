@@ -10,13 +10,14 @@ Agents read conversation history through the disclaude history query service, no
 Use the CLI supplied by the runtime:
 
 ```bash
-disclaude history query --chat <chatId> [--days N] [--limit N] [--format json|text]
+disclaude history query --chat <chatId> [--days N] [--limit N] [--backfill] [--format json|text]
 ```
 
 - `--chat` is required. Use the current chat's identifier from the request context; for another chat, use its exact id, never a guess.
 - `--days` bounds the lookback (default: `sessionRestore.historyDays`, 7). `--limit` keeps only the newest N messages across days and reports `truncatedByLimit: true` when it dropped older ones.
-- The result lists days newest-first with per-day absolute `path` and parsed messages (`direction`, `timestamp`, `messageId`, `content`). When a truncated day matters, read that day file directly instead of raising the limit blindly.
+- The result lists days newest-first with per-day absolute `path` and parsed messages (`direction`, `timestamp`, `messageId`, `content`, plus `messageType`/`attachments` with `fileKey` for non-text entries). When a truncated day matters, read that day file directly instead of raising the limit blindly.
 - A chat with no local history returns an empty result (`days: []`), not an error.
+- `--backfill` (Issue #5771) additionally lists the chat's messages for the same window through lark-cli and merges the ones missing locally (sent before the bot joined or while it was down), marked `backfilled: true` with `backfilledMessages` counting them; days with `path: ""` exist only on the channel side. Backfilled attachments carry a `fileKey` but no `localPath` — re-download with `lark-cli im +messages-resources-download` when the file itself is needed. Nothing is written to the log files.
 
 ## When context is missing (Issue #5746)
 

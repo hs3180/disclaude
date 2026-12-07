@@ -92,7 +92,7 @@ interface CliOptions {
   /** Issue #3857 Phase 2: API token for authenticating write routes */
   apiToken?: string;
   /** Issue #5603: arguments of `disclaude history query`. */
-  historyQuery?: { chatId: string; days?: number; limit?: number; format: 'json' | 'text' };
+  historyQuery?: { chatId: string; days?: number; limit?: number; format: 'json' | 'text'; backfill?: boolean };
   /** Agent work proposals reported without injected tools: `disclaude board-report write`. */
   taskReport?: { write?: boolean; inbox?: string; kind?: string };
   /** T-089 rework (#5197): everything after `disclaude research` (watch subcommand owns its flags). */
@@ -211,6 +211,14 @@ export function parseArgs(args: string[]): CliOptions {
       if (value === 'json' || value === 'text') {
         options.historyQuery.format = value;
       }
+    } else if (
+      options.command === 'history' &&
+      options.historyQuery !== undefined &&
+      arg === '--backfill'
+    ) {
+      // Issue #5771: merge messages the channel lists for the window that are
+      // missing locally (sent before the bot joined / while it was down).
+      options.historyQuery.backfill = true;
     } else if (arg === '--config' || arg === '-c') {
       const value = args[i + 1];
       if (value && !value.startsWith('-')) {
@@ -383,7 +391,7 @@ async function readStdinPayload(): Promise<string> {
 async function runHistoryCommand(options: CliOptions): Promise<void> {
   if (!options.historyQuery) {
     console.error(
-      'Usage: disclaude history query --chat <chatId> [--days N] [--limit N] [--format json|text]'
+      'Usage: disclaude history query --chat <chatId> [--days N] [--limit N] [--backfill] [--format json|text]'
     );
     process.exit(1);
   }
@@ -404,6 +412,7 @@ async function runHistoryCommand(options: CliOptions): Promise<void> {
     chatId: query.chatId,
     days: query.days,
     limit: query.limit,
+    ...(query.backfill ? { backfill: true } : {}),
   });
   if (query.format === 'text') {
     for (const day of result.days) {
