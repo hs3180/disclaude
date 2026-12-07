@@ -348,7 +348,7 @@ describe('MessageHandler', () => {
         const [{ value }] = card.body.elements[1].elements[1].behaviors;
         await handler.handleCardAction(cardActionEvent({ context: { open_message_id: 'task-card', open_chat_id: 'chat_001' },
           action: { tag: 'button', value, form_value: { credential: 'synthetic-task-private' } } }));
-        await vi.waitFor(() => expect(mockState.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: '本次鉴权操作已完成。' })));
+        await vi.waitFor(() => expect(mockState.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: '私密输入已提交，本次关联操作已完成。' })));
         expect(mockState.emitMessage).not.toHaveBeenCalled();
         expect(mockState.logCardInteraction).not.toHaveBeenCalled();
         expect(mockState.resolveActionPrompt).not.toHaveBeenCalled();
@@ -369,13 +369,13 @@ describe('MessageHandler', () => {
         const submit = cardActionEvent({ context: { open_message_id: 'task-card', open_chat_id: 'chat_001' },
           action: { tag: 'button', value, form_value: { credential: 'synthetic-task-private' } } });
         await handler.handleCardAction(submit);
-        await vi.waitFor(() => expect(mockState.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: '本次鉴权操作已完成。' })));
+        await vi.waitFor(() => expect(mockState.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: '私密输入已提交，本次关联操作已完成。' })));
         const typing = await handler.handleCardAction(cardActionEvent({ context: { open_message_id: 'task-card', open_chat_id: 'chat_001' }, action: { tag: 'input' } }));
         expect(typing).toEqual({ toast: { type: 'info', content: '输入已同步。' } });
         // A replayed submission re-asserts the terminal status, never expired text.
         await handler.handleCardAction(submit);
         await vi.waitFor(() => expect(patch).toHaveBeenCalledWith(expect.objectContaining({ path: { message_id: 'task-card' } })));
-        expect(JSON.stringify(patch.mock.calls)).toContain('本次鉴权操作已完成。');
+        expect(JSON.stringify(patch.mock.calls)).toContain('私密输入已提交，本次关联操作已完成。');
         expect(JSON.stringify([...patch.mock.calls, ...mockState.sendMessage.mock.calls])).not.toContain('重新发起');
         expect(JSON.stringify(mockState.sendMessage.mock.calls)).not.toContain('synthetic-task-private');
       } finally {handler.clearClient();}
@@ -395,7 +395,7 @@ describe('MessageHandler', () => {
     const callback = cardActionEvent({ context: { open_message_id: 'private-card', open_chat_id: 'chat_001' },
       action: { tag: 'button', value, form_value: { credential: secret } } });
     await handler.handleCardAction(callback);
-    await vi.waitFor(() => expect(mockState.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: '本次鉴权操作已完成。' })));
+    await vi.waitFor(() => expect(mockState.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: '私密输入已提交，本次关联操作已完成。' })));
     expect(consume).toHaveBeenCalledExactlyOnceWith(secret, expect.objectContaining({ actor: 'user_001', chat: 'chat_001', source: 'msg_001' }));
     expect(mockState.emitMessage).not.toHaveBeenCalled();
     expect(mockState.logCardInteraction).not.toHaveBeenCalled();
