@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { TaskResultOutbox, sanitizeDiagnosticText, type TaskCompletionReport, type TaskResultRecord } from '@disclaude/core';
-import { AgentTaskRunner, type AgentTaskRequest } from './agent-task-runner.js';
+import { AgentTaskRunner, type AgentTaskRequest, type AgentTaskResult } from './agent-task-runner.js';
 import type { AgentCreateOptions } from './factory.js';
 import type { ChatAgentCallbacks } from './types.js';
 
@@ -18,11 +18,15 @@ export interface BackgroundAgentTaskOptions {
 export interface BackgroundAgentTaskHandle {
   id: string;
   completion: Promise<TaskResultRecord>;
+  /** The child's own outcome, kept distinct from `completion`: it keeps a truncated
+   * success marked as truncated and settles once native work settles, before the
+   * result record is published or the parent is woken (Issue #5549 entry reads this). */
+  readonly native: Promise<AgentTaskResult>;
   stop(): void;
 }
 type Entry = {
   fingerprint: string; chatId: string; threadRootId?: string; busy: boolean; stopped: boolean;
-  id?: string; admission?: Promise<BackgroundAgentTaskHandle>; stopNative?: () => void;
+  id?: string; native?: Promise<AgentTaskResult>; admission?: Promise<BackgroundAgentTaskHandle>; stopNative?: () => void;
 };
 
 /** Service owns child work after the parent's tool/turn returns. Parent wakeup
@@ -50,9 +54,9 @@ export class BackgroundAgentTasks {
       await this.options.authorize(input);
       if (existing.fingerprint !== fingerprint) { throw new Error('Background operation already belongs to different work'); }
       if (existing.admission) { return await existing.admission; }
-      if (!existing.id) { throw new Error('Background admission did not complete'); }
-      const { id } = existing;
-      return { id, stop: () => {}, completion: this.options.outbox.get(id).then(async record => {
+      if (!existing.id || !existing.native) { throw new Error('Background admission did not complete'); }
+      const { id, native } = existing;
+      return { id, native, stop: () => {}, completion: this.options.outbox.get(id).then(async record => {
         if (!record) { throw new Error('Existing background task needs result reconciliation; work was not repeated'); }
         await this.options.authorize(input);
         return record;
@@ -91,6 +95,7 @@ export class BackgroundAgentTasks {
       task = runner.start({ ...input }, this.options.callbacks(input));
     } catch (error) { await runner.close(); throw error; }
     entry.id = task.id;
+    entry.native = task.completion;
     entry.stopNative = task.stop;
     const completion = (async (): Promise<TaskResultRecord> => {
       try {
@@ -121,7 +126,7 @@ export class BackgroundAgentTasks {
     })();
     this.track(completion);
     const stop = (): void => { entry.stopped = true; task.stop(); };
-    return { id: task.id, completion, stop };
+    return { id: task.id, native: task.completion, completion, stop };
   }
   isBusy(chatId: string): boolean { return [...this.operations.values()].some(entry => entry.chatId === chatId && entry.busy); }
   stopForParent(chatId: string, threadRootId?: string): boolean {

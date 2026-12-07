@@ -1,4 +1,5 @@
 import { isPrivateWorkflowRequest, type PrivateWorkflowRequest } from './channels/feishu/private-workflows.js';
+import { AgentTaskEntryError, type AgentTaskEntry, type AgentTaskEntryErrorCode } from './agents/agent-task-entry.js';
 /**
  * HTTP API Server for disclaude service.
  *
@@ -43,6 +44,36 @@ import type {
 } from './research/watch-service.js';
 
 const logger = createLogger('HttpApiServer');
+
+/** Issue #5549: agent task entry error code → HTTP status. `rejected` is the owner's
+ * refusal (Project/permission gone, duplicate operation) — a request the current state
+ * cannot satisfy; `closing` is the service draining, so retryable later. */
+const AGENT_TASK_ERROR_STATUS: Readonly<Record<AgentTaskEntryErrorCode, number>> = {
+  'invalid-request': 400,
+  'project-unavailable': 400,
+  'directory-unavailable': 400,
+  'directory-outside-project': 400,
+  rejected: 400,
+  'no-verified-turn': 403,
+  'not-found': 404,
+  closing: 503,
+};
+
+/** Issue #5549: the `{chatId, id[, wait]}` body for result/stop. Like `start`, these
+ * endpoints accept no identity field: an unknown key is refused, not ignored. */
+function agentTaskTarget(body: Record<string, unknown>, allowWait: boolean):
+  | { chatId: string; id: string; wait?: number }
+  | { error: string } {
+  const allowed = allowWait ? new Set(['chatId', 'id', 'wait']) : new Set(['chatId', 'id']);
+  const extra = Object.keys(body).filter(key => !allowed.has(key));
+  if (extra.length) { return { error: `Agent task request must not carry ${extra.join(', ')}: identity is supplied by the service` }; }
+  if (typeof body.chatId !== 'string' || !body.chatId.trim()) { return { error: 'chatId is required' }; }
+  if (typeof body.id !== 'string' || !body.id.trim()) { return { error: 'id is required' }; }
+  if (body.wait !== undefined && (typeof body.wait !== 'number' || !Number.isFinite(body.wait) || body.wait < 0)) {
+    return { error: 'wait must be a non-negative number of seconds' };
+  }
+  return { chatId: body.chatId, id: body.id, ...(body.wait === undefined ? {} : { wait: body.wait }) };
+}
 
 export interface ChannelCapabilitySnapshot {
   id: string;
@@ -379,6 +410,11 @@ export class HttpApiServer {
   setPrivateWorkflowHandler(handler: (request: PrivateWorkflowRequest) => Promise<{ actionId: string }>): void {
     this.privateWorkflowHandler = handler;
   }
+  /** Issue #5549: the standalone subtask entry (CLI `agent_task_*` + built-in skill). */
+  private agentTaskEntry?: Pick<AgentTaskEntry, 'start' | 'result' | 'stop'>;
+  setAgentTaskEntry(entry: Pick<AgentTaskEntry, 'start' | 'result' | 'stop'>): void {
+    this.agentTaskEntry = entry;
+  }
 
   private sendInteractiveHandler?: SendInteractiveHandler;
   private listTempChatsHandler?: ListTempChatsHandler;
@@ -711,6 +747,12 @@ export class HttpApiServer {
     this.addRoute('POST', '/api/send-message', this.handleSendMessage.bind(this));
     // Issue #4279: REST parity with REST API sendCard.
     this.addRoute('POST', '/api/private-workflows', this.handlePrivateWorkflow.bind(this));
+    // Issue #5549: standalone subtask entry (CLI `agent_task_*` + built-in skill).
+    // The body names only the chat; actor/source/thread come from the service's own
+    // record of that chat's active verified human turn, so no identity field is read here.
+    this.addRoute('POST', '/api/agent-tasks', this.handleAgentTaskStart.bind(this));
+    this.addRoute('POST', '/api/agent-tasks/result', this.handleAgentTaskResult.bind(this));
+    this.addRoute('POST', '/api/agent-tasks/stop', this.handleAgentTaskStop.bind(this));
     this.addRoute('POST', '/api/send-card', this.handleSendCard.bind(this));
     // Issue #4279: REST parity with REST API sendInteractive.
     this.addRoute('POST', '/api/send-interactive', this.handleSendInteractive.bind(this));
@@ -1488,6 +1530,61 @@ export class HttpApiServer {
     if (!isPrivateWorkflowRequest(body)) {this.sendJson(res, 400, { ok: false, message: 'Invalid private workflow request' }); return;}
     try {this.sendJson(res, 200, { ok: true, ...await this.privateWorkflowHandler(body) });}
     catch {this.sendJson(res, 500, { ok: false, message: 'Private workflow request failed' });}
+  }
+
+  /**
+   * Issue #5549: POST /api/agent-tasks — start a subtask under the chat's active
+   * verified turn. The body is passed to the entry unchanged: the entry, not the
+   * transport, is where identity fields are refused, so REST and CLI share one rule.
+   */
+  private async handleAgentTaskStart(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // Starts executable work with the identity of a verified human turn: never in unauthenticated API mode.
+    if (!this.config.apiToken) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks require API authentication' }); return;}
+    const entry = this.agentTaskEntry;
+    if (!entry) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks unavailable' }); return;}
+    const body = await this.readOptionalJsonObject(req, res);
+    if (!body) { return; }
+    await this.answerAgentTask(res, () => entry.start(body));
+  }
+
+  /** Issue #5549: POST /api/agent-tasks/result — `{chatId, id, wait?}`; running until the native turn settles. */
+  private async handleAgentTaskResult(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.config.apiToken) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks require API authentication' }); return;}
+    const entry = this.agentTaskEntry;
+    if (!entry) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks unavailable' }); return;}
+    const body = await this.readOptionalJsonObject(req, res);
+    if (!body) { return; }
+    const target = agentTaskTarget(body, true);
+    if ('error' in target) { this.sendJson(res, 400, { ok: false, code: 'invalid-request', message: target.error }); return; }
+    const { chatId, id } = target;
+    await this.answerAgentTask(res, () => entry.result(id, chatId, target.wait === undefined ? {} : { wait: target.wait }));
+  }
+
+  /** Issue #5549: POST /api/agent-tasks/stop — `{chatId, id}`; stops only that task. */
+  private async handleAgentTaskStop(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.config.apiToken) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks require API authentication' }); return;}
+    const entry = this.agentTaskEntry;
+    if (!entry) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks unavailable' }); return;}
+    const body = await this.readOptionalJsonObject(req, res);
+    if (!body) { return; }
+    const target = agentTaskTarget(body, false);
+    if ('error' in target) { this.sendJson(res, 400, { ok: false, code: 'invalid-request', message: target.error }); return; }
+    await this.answerAgentTask(res, () => Promise.resolve(entry.stop(target.id, target.chatId)));
+  }
+
+  /** Issue #5549: entry error code → HTTP status. Only code+message leave the service;
+   * entry messages name nothing outside the request. */
+  private async answerAgentTask(res: ServerResponse, run: () => Promise<object>): Promise<void> {
+    try {
+      this.sendJson(res, 200, { ok: true, ...await run() });
+    } catch (err) {
+      if (err instanceof AgentTaskEntryError) {
+        this.sendJson(res, AGENT_TASK_ERROR_STATUS[err.code], { ok: false, code: err.code, message: err.message });
+        return;
+      }
+      logger.error({ err }, 'agent task request failed');
+      this.sendJson(res, 500, { ok: false, code: 'internal', message: 'Agent task request failed' });
+    }
   }
 
   private async handleSendCard(
