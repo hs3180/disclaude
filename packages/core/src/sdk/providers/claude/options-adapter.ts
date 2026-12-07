@@ -15,6 +15,9 @@ import * as path from 'node:path';
 import { Config } from '../../../config/index.js';
 import { installedDiagnosticsPlugin } from '../../../skills/diagnostics-plugin.js';
 
+/** Default `SLASH_COMMAND_TOOL_CHAR_BUDGET` for the Claude subprocess (#5783); fits every builtin skill description with headroom. */
+export const SKILL_LISTING_CHAR_BUDGET = '20000';
+
 /**
  * 适配统一选项为 Claude SDK 选项
  *
@@ -41,6 +44,15 @@ export function adaptOptions(
   // Explicit values (including empty strings) preserve native/operator control.
   environment.BASH_DEFAULT_TIMEOUT_MS ??= '600000';
   environment.BASH_MAX_TIMEOUT_MS ??= '1800000';
+  // Skill listing budget (#5783): the harness caps the skill listing at
+  // context tokens × 4 × skillListingBudgetFraction (0.01 → 8000 chars at a
+  // 200k window) and drops descriptions from non-bundled skills first, so the
+  // builtin local-plugin skills were listed by name only. Claude Code's own
+  // bundled skills take ~5.3k of that budget and the builtin descriptions add
+  // ~4.7k (~10.7k total); keep them all in the default budget. This is a
+  // harness-internal switch: the regression in options-adapter.test.ts fails
+  // when builtin descriptions outgrow it. Explicit values are preserved.
+  environment.SLASH_COMMAND_TOOL_CHAR_BUDGET ??= SKILL_LISTING_CHAR_BUDGET;
   sdkOptions.env = environment;
 
   // 基本选项
