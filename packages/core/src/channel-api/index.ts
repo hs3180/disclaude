@@ -19,6 +19,7 @@ export {
 export {
   ChannelApiClient,
   ChannelApiRequestError,
+  ChannelApiDeliveryUnknownError,
   normalizeChannelApiBaseUrl,
   type ChannelApiClientOptions,
   type ChannelApiFailureDetails,
@@ -37,4 +38,5 @@ export {
   type ChannelApiMethodErrorType,
   type ChannelApiMethodResult,
   type ChannelApiClientLike,
+  type ChannelApiDeliveryStatus,
 } from './client-methods.js';
