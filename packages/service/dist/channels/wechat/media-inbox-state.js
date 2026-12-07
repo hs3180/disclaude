@@ -7,7 +7,11 @@ export function validMediaInbox(value) {
         if (!e || typeof e !== 'object' || typeof e.id !== 'string' || !e.id || typeof e.recoveryId !== 'string'
             || !['pending', 'dispatching', 'uncertain', 'failed'].includes(e.state) || !Number.isInteger(e.failures)
             || e.failures < 0 || e.failures > MAX_FAILURES || !Number.isFinite(e.nextAt) || !Number.isFinite(e.expiresAt)
-            || (e.reported !== undefined && typeof e.reported !== 'boolean')) {
+            || (e.reported !== undefined && typeof e.reported !== 'boolean')
+            || (e.pendingRequest !== undefined && (typeof e.pendingRequest !== 'object'
+                || typeof e.pendingRequest.text !== 'string' || !e.pendingRequest.text || e.pendingRequest.text.length > 4000
+                || typeof e.pendingRequest.messageId !== 'string' || !e.pendingRequest.messageId
+                || !Number.isFinite(e.pendingRequest.timestamp)))) {
             return false;
         }
         const u = e.update;

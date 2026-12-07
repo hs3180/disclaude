@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.33] - 2026-12-07
+
+### Fixed
+
+- WeChat multi-image comparison: queued inbound images are now visible to the
+  comparison turn (#5754; #5755). When images or files from the same peer are
+  still queued, downloading or being delivered, a text message sent meanwhile
+  is delivered with one bounded system note appended — that N earlier
+  image/file messages are still being processed (queued / downloading), cannot
+  be read yet and need not be sent again — carrying counts and status only,
+  never a time estimate. When nothing is queued the delivered content is
+  byte-identical to before. Once the attachment is ready, the recovery turn
+  resumes, in a single turn, the latest text that peer sent while the media was
+  queued (system note + that text verbatim + the attachment) and records
+  `resumedRequest: true` / `resumedFromMessageId` in the turn metadata; the
+  slot is one per peer, last-wins and replayed once, and a recovery turn with
+  no queued text keeps the previous English generic prefix unchanged.
+- Permanent media-failure notices now name the undelivered attachment (file
+  name, or the Nth image plus the message time); private CDN references
+  (`aeskey`, `encrypt_query_param`, `url`) are never echoed. Queued-request
+  records are validated on persist (`PendingMediaRequest`: `text` of at most
+  4000 characters, `messageId`, `timestamp`).
+
+### Known limits
+
+- Only the last text sent while media was queued is resumed; earlier texts stay
+  in the conversation history but are not injected into the recovery turn. A
+  text that arrives during the recovery packaging window (millisecond race) is
+  not resumed and is never delivered twice. Real WeChat end-to-end delivery was
+  not exercised; verification is service-side synthetic replay
+  (`message-listener-pending-status.test.ts`, 11 cases).
+
 ## [0.6.32] - 2026-12-01
 
 ### Added

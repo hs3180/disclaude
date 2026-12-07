@@ -1,11 +1,11 @@
 {
-  "sourceCommit": "6965d88c8f7c2d6c1985b3b7a1df4b948413c7e4",
-  "sourceFingerprint": "06093afb60e27ba87cc42a3718962272037cbe82cdcdd04c05a85f00837e9d0f",
-  "version": "0.6.32",
+  "sourceCommit": "1d9f31850adf7b3dcd3a26c119f70770e1e6af95",
+  "sourceFingerprint": "fa23bf7279c21e5bf32efb33b1d620c5b8b11729a779c7fd55966bbebe3d3bb7",
+  "version": "0.6.33",
   "generator": "scripts/build-git-release.mjs",
   "build": {
     "command": "tsc --build --force",
     "typescriptVersion": "5.9.3",
-    "runtimeFingerprint": "a78106922c40548167305b62e5d40976f0077b78908f6ed6f01c2fdc85ba48f1"
+    "runtimeFingerprint": "caa67a73c776cf995453520ddcd7e3fd0237d2955ed7560d2f1defd849a56fce"
   }
 }
