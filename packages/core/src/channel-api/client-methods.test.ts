@@ -54,6 +54,53 @@ describe('client-methods', () => {
       expect(result.success).toBe(false);
       expect(result.error).toContain('REST API down');
     });
+
+    // Issue #5782: failures carry a machine-readable delivery conclusion.
+    it('marks a failure without a verifiable receipt as unknown', async () => {
+      const { ChannelApiDeliveryUnknownError } = await import('./client.js');
+      const client = createMockClient({
+        sendMessage: new ChannelApiDeliveryUnknownError('CHANNEL_API_REQUEST_FAILED: REST sendMessage (invalid JSON response, status 200)'),
+      });
+      const { sendMessage } = await import('./client-methods.js');
+
+      const result = await sendMessage(client, 'oc_test', 'hi');
+
+      expect(result).toMatchObject({ success: false, errorType: 'channel_api_request_failed', deliveryStatus: 'unknown' });
+      expect(result.failure).toBeUndefined();
+    });
+
+    it('marks a plain failure and an explicit server rejection as not sent', async () => {
+      const { ChannelApiRequestError } = await import('./client.js');
+      const { sendMessage } = await import('./client-methods.js');
+
+      const plain = await sendMessage(createMockClient({ sendMessage: new Error('REST API down') }), 'oc_test', 'hi');
+      const rejected = await sendMessage(
+        createMockClient({ sendMessage: new ChannelApiRequestError('CHANNEL_API_REQUEST_FAILED: REST sendMessage (HTTP 400: chat id is invalid)', { diagnosticId: 'd1' }) }),
+        'oc_test',
+        'hi',
+      );
+
+      expect(plain.deliveryStatus).toBe('not_sent');
+      expect(rejected).toMatchObject({ success: false, deliveryStatus: 'not_sent', failure: { diagnosticId: 'd1' } });
+    });
+
+    it('keeps a channel-reported unknown outcome unknown', async () => {
+      const { ChannelApiRequestError } = await import('./client.js');
+      const { sendMessage } = await import('./client-methods.js');
+      const client = createMockClient({
+        sendMessage: new ChannelApiRequestError('CHANNEL_API_REQUEST_FAILED: REST sendMessage (HTTP 500: outcome unknown)', {
+          diagnostics: { errorKind: 'delivery-outcome-unknown' },
+        }),
+      });
+
+      const result = await sendMessage(client, 'oc_test', 'hi');
+
+      expect(result).toMatchObject({
+        success: false,
+        deliveryStatus: 'unknown',
+        failure: { diagnostics: { errorKind: 'delivery-outcome-unknown' } },
+      });
+    });
   });
 
   describe('sendCard', () => {

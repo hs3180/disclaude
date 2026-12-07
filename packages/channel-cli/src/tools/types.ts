@@ -4,6 +4,8 @@
  * @module channel-cli/tools/types
  */
 
+import type { ChannelApiDeliveryStatus } from '@disclaude/core';
+
 /**
  * Result type for send_message tool.
  */
@@ -11,6 +13,14 @@ export interface SendMessageResult {
   success: boolean;
   message: string;
   error?: string;
+  /**
+   * Machine-readable delivery conclusion (Issue #5782): 'sent' = the service
+   * reported the platform accepted the message; 'not_sent' = proven not
+   * delivered or explicitly rejected; 'unknown' = the request was sent but no
+   * verifiable receipt came back — confirm the actual delivery before
+   * retrying, never blindly resend.
+   */
+  deliveryStatus?: ChannelApiDeliveryStatus;
   /**
    * Delivery position echoed in the success message (Issue #5722):
    * 'thread-reply' — delivered under the requested --parent; 'chat-root' —
