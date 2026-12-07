@@ -19,6 +19,8 @@ import {
   CooldownManager,
   // Issue #4648 residual ⑥: restart-surviving failure streaks
   TaskFailureStore,
+  // Issue #5777: at-most-once fixed-text deliveries across restarts
+  FixedTextDeliveryStore,
   Config,
   // Issue #4388: select Agent SDK backend from config at boot.
   setDefaultProvider,
@@ -423,6 +425,10 @@ export class DisclaudeService extends EventEmitter {
     const failureDir = path.join(schedulesDir, '.failures');
     this.taskFailureStore = new TaskFailureStore({ dir: failureDir });
 
+    // Issue #5777: fixed-text occurrences are reserved on disk before their
+    // transport call, so a restart or a crash mid-delivery never resends one.
+    const deliveryStore = new FixedTextDeliveryStore({ dir: path.join(schedulesDir, '.outbound') });
+
     // Step 2: Initialize ScheduleManager
     logger.info('Scheduler init step 2/6: Initializing ScheduleManager');
     this.scheduleManager = new ScheduleManager({ schedulesDir, onDiagnostic: onScheduleDiagnostic });
@@ -440,6 +446,8 @@ export class DisclaudeService extends EventEmitter {
       cooldownManager: this.cooldownManager,
       // Issue #4648 residual ⑥: persist failure streaks across restarts
       failureStore: this.taskFailureStore,
+      // Issue #5777: at-most-once fixed-text delivery per occurrence
+      deliveryStore,
       callbacks: schedulerCallbacks,
       // Issue #3582: Route through InputMessageRouter to existing agents
       inputMessageRouter: this.inputMessageRouter,
