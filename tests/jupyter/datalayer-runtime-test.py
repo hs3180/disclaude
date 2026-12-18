@@ -125,12 +125,16 @@ class FakeClient:
     allow_stdin = False
     def __init__(self):
         self.started = []
+        self.stopped = False
         self.release = asyncio.Event()
         self.ready = asyncio.Event()
         self.ready.set()
         self.interrupted = False
         self.incarnation = "incarnation-1"
         self.hook = None
+
+    def stop_channels(self):
+        self.stopped = True
 
     def kernel_info(self):
         return "native-info"
@@ -163,6 +167,20 @@ async def until(predicate):
             return
         await asyncio.sleep(0.002)
     raise AssertionError("Test fixture did not reach expected state")
+
+
+class FakeServer:
+    """The server's kernel table: membership through ``in``, KeyError otherwise."""
+
+    def __init__(self, kernels, interrupt_kernel):
+        self.kernels = kernels
+        self.interrupt_kernel = interrupt_kernel
+
+    def get_kernel(self, kernel_id):
+        return self.kernels[kernel_id]
+
+    def __contains__(self, kernel_id):
+        return kernel_id in self.kernels
 
 
 class CancellationTests(unittest.IsolatedAsyncioTestCase):
@@ -416,14 +434,12 @@ class OutputTests(unittest.TestCase):
 class StackTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.client = FakeClient()
-        self.client.stop_channels = lambda: None
         async def interrupt_kernel(kernel_id):
             self.client.interrupted = True
             self.client.release.set()
-        manager = SimpleNamespace(get_kernel=lambda kernel_id: SimpleNamespace(
-            client=lambda: self.client, provisioner=SimpleNamespace(pid=123)),
-            interrupt_kernel=interrupt_kernel)
-        self.stack = stack_module.ExecutionStack(manager, None, result_max_records=2)
+        self.kernels = {"kernel": SimpleNamespace(
+            client=lambda: self.client, provisioner=SimpleNamespace(pid=123))}
+        self.stack = stack_module.ExecutionStack(FakeServer(self.kernels, interrupt_kernel), None, result_max_records=2)
 
     async def asyncTearDown(self):
         self.client.release.set()
@@ -489,6 +505,55 @@ class StackTests(unittest.IsolatedAsyncioTestCase):
         await self.stack._ExecutionStack__tasks["kernel"].join()
         self.assertEqual(received, [(None, False)])
         self.assertEqual(self.stack.get("kernel", uid)["status"], "ok")
+
+    async def test_gone_kernel_releases_client_worker_and_queue_but_keeps_results(self):
+        uid = self.stack.put("kernel", "quick", {"cell_id": "first"})
+        await self.stack._ExecutionStack__tasks["kernel"].join()
+        worker = self.stack._ExecutionStack__workers["kernel"]
+        del self.kernels["kernel"]
+        self.stack._release_gone_kernels()
+        await asyncio.gather(worker, return_exceptions=True)
+        self.assertEqual(self.stack._ExecutionStack__kernel_clients, {})
+        self.assertEqual(self.stack._ExecutionStack__workers, {})
+        self.assertEqual(self.stack._ExecutionStack__tasks, {})
+        self.assertTrue(self.client.stopped)
+        self.assertEqual(self.stack.get("kernel", uid)["status"], "ok")
+        self.assertEqual(self.stack.get("kernel", uid)["cell_id"], "first")
+
+    async def test_next_submission_releases_gone_kernel_and_leaves_live_ones(self):
+        uid = self.stack.put("kernel", "quick")
+        await self.stack._ExecutionStack__tasks["kernel"].join()
+        self.kernels["other"] = SimpleNamespace(client=FakeClient, provisioner=None)
+        del self.kernels["kernel"]
+        self.stack.put("other", "quick")
+        await self.stack._ExecutionStack__tasks["other"].join()
+        self.assertEqual(list(self.stack._ExecutionStack__kernel_clients), ["other"])
+        self.assertEqual(list(self.stack._ExecutionStack__workers), ["other"])
+        self.assertTrue(self.client.stopped)
+        self.assertEqual(self.stack.get("kernel", uid)["status"], "ok")
+
+    async def test_request_in_flight_on_vanished_kernel_is_left_alone(self):
+        self.stack.put("kernel", "slow")
+        await until(lambda: self.client.started == ["slow"])
+        del self.kernels["kernel"]
+        self.stack._release_gone_kernels()
+        self.assertIn("kernel", self.stack._ExecutionStack__kernel_clients)
+        self.assertIn("kernel", self.stack._ExecutionStack__workers)
+        self.assertFalse(self.client.stopped)
+
+    async def test_local_clients_share_one_stack_context_freed_on_dispose(self):
+        self.stack.put("kernel", "quick")
+        await self.stack._ExecutionStack__tasks["kernel"].join()
+        context = self.stack._ExecutionStack__zmq_context
+        self.assertIsNotNone(context)
+        self.assertIs(self.client.context, context)
+        self.kernels["other"] = SimpleNamespace(client=FakeClient, provisioner=None)
+        self.stack.put("other", "quick")
+        await self.stack._ExecutionStack__tasks["other"].join()
+        self.assertIs(self.stack._ExecutionStack__kernel_clients["other"].context, context)
+        await self.stack.dispose()
+        self.assertTrue(context.closed)
+        self.assertIsNone(self.stack._ExecutionStack__zmq_context)
 
 
 class LiveSourceTests(unittest.IsolatedAsyncioTestCase):
