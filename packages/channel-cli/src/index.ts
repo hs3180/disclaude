@@ -42,3 +42,4 @@ export { getChatIdValidationError } from './utils/chat-id-validator.js';
 
 export { request_private_input } from './tools/request-private-input.js';
 export { agent_task_start, agent_task_result, agent_task_stop, type AgentTaskView } from './tools/agent-task.js';
+export { task_question_ask } from './tools/task-question-ask.js';
