@@ -239,7 +239,12 @@ describe('agent-defined private workflows', () => {
       // The one-shot is consumed: a replay re-asserts the same terminal status
       // and the consumer does not run again.
       expect(await s.workflows.submit(s.callback())).toBe(true);
-      expect(s.update).toHaveBeenCalledTimes(2);
+      // Both submissions painted the same terminal card (asserted by argument,
+      // not by a global update count).
+      const failedCardRepaints = (s.update.mock.calls as unknown[][]).filter(
+        (call) => call[0] === 'card' && JSON.stringify(call[1]).includes(failedText),
+      );
+      expect(failedCardRepaints).toHaveLength(2);
       expect(verifications).toBe(1);
       // Private boundary: no input value, request header or consumer output
       // reaches the card or the chat.

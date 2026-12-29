@@ -10,6 +10,15 @@ export const PRIVATE_INPUT_EXPIRED = '表单无效、已过期或已使用（服
  * did not finish successfully — typically after the credential itself was
  * accepted — so it must not read as a rejected credential or invite a
  * resubmission. Card and chat notification share this text.
+ *
+ * `denied` is never produced by the core action boundary itself
+ * (action-bound-input.ts only maps a consumer's own `'denied'` return through;
+ * private-process-action.ts yields succeeded/failed) — the wording exists for
+ * that pass-through case and is not a claim that the core denies credentials.
+ * The `failed` text points at follow-up results because #5411's notifier
+ * delivers `private input <id> failed` to the waiting session
+ * (private-workflows.ts submit → setPrivateWorkflowNotifier), which is what
+ * follows up; tests/e2e/private-input-resume.test.ts covers that delivery.
  */
 export function privateInputStatusText(outcome: 'succeeded' | 'denied' | 'failed'): string {
   return outcome === 'succeeded' ? '私密输入已提交，本次关联操作已完成。'
