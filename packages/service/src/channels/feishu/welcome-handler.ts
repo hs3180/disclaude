@@ -102,7 +102,7 @@ export class WelcomeHandler {
     const userIds = [...new Set((event.users ?? []).map(user => user?.user_id?.open_id).filter((id): id is string => !!id))];
     if (!userIds.length) { return; }
     logger.debug({ chatId: event.chat_id, userCount: userIds.length }, 'Users joined group; no automatic message (#5761)');
-    await this.welcomeService.handleUserJoinedGroup(event.chat_id, CHAT_TYPE_FROM_MEMBER_ADDED, userIds);
+    await this.welcomeService.handleUserJoinedGroup(event.chat_id, CHAT_TYPE_FROM_MEMBER_ADDED);
   }
 
   /**
@@ -144,8 +144,7 @@ export class WelcomeHandler {
         { chatId: event.chat_id, userCount: userMembers.length },
         'Users joined group; no automatic message (#5761)'
       );
-      const userIds = userMembers.map((m) => m.member_id);
-      await this.welcomeService.handleUserJoinedGroup(event.chat_id, CHAT_TYPE_FROM_MEMBER_ADDED, userIds);
+      await this.welcomeService.handleUserJoinedGroup(event.chat_id, CHAT_TYPE_FROM_MEMBER_ADDED);
     }
   }
 }

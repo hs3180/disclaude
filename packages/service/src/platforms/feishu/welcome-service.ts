@@ -138,13 +138,10 @@ export class WelcomeService {
    *
    * @param chatId - The group chat ID (address only; classification is by chatType)
    * @param chatType - The chat type from the triggering event
-   * @param userIds - Array of user open_ids who joined (logged only)
    */
-  handleUserJoinedGroup(chatId: string, chatType: ChatType, userIds?: string[]): Promise<void> {
+  handleUserJoinedGroup(chatId: string, chatType: ChatType): Promise<void> {
     if (!isGroupChat(chatType)) {
       logger.warn({ chatId, chatType }, 'handleUserJoinedGroup called with non-group chat type');
-    } else {
-      logger.debug({ chatId, userCount: userIds?.length }, 'Users joined group; automatic guidance stays silent');
     }
     return Promise.resolve();
   }

@@ -72,7 +72,7 @@ describe('WelcomeHandler', () => {
         { user_id: { open_id: 'ou_joiner' } },
       ],
     });
-    expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith('oc_native_group', 'group', ['ou_joiner']);
+    expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith('oc_native_group', 'group');
     expect(mockService.handleBotAddedToGroup).not.toHaveBeenCalled();
   });
 
@@ -275,11 +275,7 @@ describe('WelcomeHandler', () => {
 
       await handler.handleChatMemberAdded(data);
 
-      expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith(
-        'oc_group456',
-        'group',
-        ['ou_user1', 'ou_user2'],
-      );
+      expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith('oc_group456', 'group');
       expect(mockService.handleBotAddedToGroup).not.toHaveBeenCalled();
     });
 
@@ -412,11 +408,7 @@ describe('WelcomeHandler', () => {
 
       // Bot not in members (wrong member_id_type or wrong member_id), so user join handler
       expect(mockService.handleBotAddedToGroup).not.toHaveBeenCalled();
-      expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith(
-        'oc_test',
-        'group',
-        ['test_app_id', 'different_app', 'ou_user1'],  // All filtered as non-bot users
-      );
+      expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith('oc_test', 'group');
     });
 
     it('should handle members array with undefined entries gracefully', async () => {
@@ -435,11 +427,7 @@ describe('WelcomeHandler', () => {
 
       await handler.handleChatMemberAdded(data);
 
-      expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith(
-        'oc_group',
-        'group',
-        ['ou_user1', 'ou_user2'],
-      );
+      expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith('oc_group', 'group');
     });
   });
 });

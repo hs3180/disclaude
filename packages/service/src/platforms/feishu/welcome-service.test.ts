@@ -35,16 +35,16 @@ describe('WelcomeService', () => {
     sendMessageMock.mockRejectedValueOnce(new Error('delivery outcome unknown'));
     await Promise.all([
       service.handleBotAddedToGroup('group', 'group'),
-      service.handleUserJoinedGroup('group', 'group', ['user']),
+      service.handleUserJoinedGroup('group', 'group'),
       service.handleBotAddedToGroup('group', 'group'),
     ]);
     expect(sendMessageMock).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(23 * 60 * 60 * 1000);
-    await service.handleUserJoinedGroup('group', 'group', ['user']);
+    await service.handleUserJoinedGroup('group', 'group');
     await service.handleBotAddedToGroup('group', 'group');
     expect(sendMessageMock).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(60 * 60 * 1000);
-    await service.handleUserJoinedGroup('group', 'group', ['user']);
+    await service.handleUserJoinedGroup('group', 'group');
     await service.handleBotAddedToGroup('group', 'group');
     expect(sendMessageMock).toHaveBeenCalledTimes(2);
   });
@@ -53,7 +53,7 @@ describe('WelcomeService', () => {
     const denied = new WelcomeService({ generateWelcomeMessage: () => undefined, sendMessage: sendMessageMock });
     expect(await denied.handleFirstPrivateChat('user', 'p2p')).toBe('skipped');
     await denied.handleBotAddedToGroup('group', 'group');
-    await denied.handleUserJoinedGroup('other', 'topic', ['user']);
+    await denied.handleUserJoinedGroup('other', 'topic');
     service.setEnabled('group', false);
     await service.handleBotAddedToGroup('group', 'group');
     expect(sendMessageMock).not.toHaveBeenCalled();
@@ -105,7 +105,7 @@ describe('WelcomeService', () => {
 
   describe('handleUserJoinedGroup', () => {
     it('sends nothing when users join a group the bot is already in (#5761)', async () => {
-      await service.handleUserJoinedGroup('oc_test123', 'group', ['ou_user1', 'ou_user2']);
+      await service.handleUserJoinedGroup('oc_test123', 'group');
 
       expect(sendMessageMock).not.toHaveBeenCalled();
       // A join must not consume the group's automatic-prompt slot either.
@@ -116,7 +116,7 @@ describe('WelcomeService', () => {
       const generateWelcomeMessage = vi.fn(() => '👋 Welcome!');
       const joined = new WelcomeService({ generateWelcomeMessage, sendMessage: sendMessageMock });
 
-      await joined.handleUserJoinedGroup('oc_test123', 'group', ['ou_user1']);
+      await joined.handleUserJoinedGroup('oc_test123', 'group');
       await joined.handleUserJoinedGroup('oc_test123', 'group');
 
       expect(generateWelcomeMessage).not.toHaveBeenCalled();
@@ -125,14 +125,14 @@ describe('WelcomeService', () => {
 
     it('adds no message after the group already received the bot welcome', async () => {
       await service.handleBotAddedToGroup('oc_test123', 'group');
-      await service.handleUserJoinedGroup('oc_test123', 'group', ['ou_user2']);
+      await service.handleUserJoinedGroup('oc_test123', 'group');
 
       expect(sendMessageMock).toHaveBeenCalledTimes(1);
       expect(sendMessageMock).toHaveBeenCalledWith('oc_test123', '👋 Welcome!');
     });
 
     it('should not send message to non-group chat type', async () => {
-      await service.handleUserJoinedGroup('ou_test123', 'p2p', ['ou_user1']);
+      await service.handleUserJoinedGroup('ou_test123', 'p2p');
 
       expect(sendMessageMock).not.toHaveBeenCalled();
     });
