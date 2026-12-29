@@ -109,6 +109,18 @@ export function resolveStartupApiToken(explicitToken?: string): string {
   return explicitToken || crypto.randomBytes(32).toString('base64url');
 }
 
+/**
+ * Issue #5789: publish the startup credential before any channel or session can
+ * spawn an agent child. The bound address is only known after the HTTP API
+ * listens (`publishChannelApiEnvironment` below); the token is known now, and a
+ * child spawned without it keeps the gap for its whole lifetime.
+ */
+export function publishChannelApiToken(apiToken?: string, env: NodeJS.ProcessEnv = process.env): void {
+  if (apiToken) {
+    env.DISCLAUDE_API_TOKEN = apiToken;
+  }
+}
+
 /** Publish the bound server's address and matching auth for managed child processes. */
 export function publishChannelApiEnvironment(
   baseUrl: string,
@@ -459,6 +471,11 @@ export async function main(): Promise<void> {
   }
 
   options.apiToken = resolveStartupApiToken(options.apiToken);
+  // Issue #5789: channels start listening before the HTTP API binds, so the
+  // first session after a restart can spawn its agent child before the bound
+  // address is published. The token does not depend on the address; publish it
+  // now so no child is ever spawned without it.
+  publishChannelApiToken(options.apiToken);
 
   // Initialize logger with file logging support.
   // When LOG_TO_FILE=true (set by launchd), writes to a single log file.
