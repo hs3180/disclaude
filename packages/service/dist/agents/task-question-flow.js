@@ -1,3 +1,5 @@
+/** The saved answer is the user event a host re-checks before waking. */
+const callbackOf = (record) => record.answer ? { actorId: record.question.actorId, messageId: record.answer.messageId } : undefined;
 /** Finite host operations, never a promise waiting on a future human answer.
  * Call acceptAuthenticatedAnswer only from a verified channel callback, not a
  * model tool/REST body. The host retains Goal/Project and task control gates.
@@ -62,7 +64,7 @@ export class TaskQuestionFlow {
             if (current.cancelled || answer.actorId !== question.actorId || answer.chatId !== question.chatId || current.delivery === 'prepared') {
                 throw new Error('Callback does not belong to this live task question');
             }
-            await this.ports.authorize(question, 'answer');
+            await this.ports.authorize(question, 'answer', answer);
             if (current.delivery !== 'delivered') {
                 const receipt = await this.ports.reconcileCard(Object.freeze(structuredClone(question)), answer.messageId);
                 if (receipt.messageId !== answer.messageId) {
@@ -70,14 +72,14 @@ export class TaskQuestionFlow {
                 }
                 current = await this.ports.store.confirmDelivery(id, receipt);
             }
-            await this.ports.authorize(current.question, 'answer');
+            await this.ports.authorize(current.question, 'answer', answer);
             return await this.ports.store.answer(id, answer);
         });
     }
     wake(id) {
         return this.track(async () => {
             const current = await this.read(id);
-            await this.ports.authorize(current.question, 'wake');
+            await this.ports.authorize(current.question, 'wake', callbackOf(current));
             if (this.closing) {
                 throw new Error('Task question flow is closing');
             }
@@ -93,7 +95,7 @@ export class TaskQuestionFlow {
                 if (this.closing) {
                     throw new Error('Task question flow is closing');
                 }
-                await this.ports.authorize(intent.record.question, 'wake');
+                await this.ports.authorize(intent.record.question, 'wake', callbackOf(intent.record));
                 if (this.closing) {
                     throw new Error('Task question flow is closing');
                 }
@@ -115,7 +117,7 @@ export class TaskQuestionFlow {
     reconcileWake(id) {
         return this.track(async () => {
             const current = await this.read(id);
-            await this.ports.authorize(current.question, 'wake');
+            await this.ports.authorize(current.question, 'wake', callbackOf(current));
             if (current.cancelled || !['sending', 'uncertain', 'delivered'].includes(current.wake)) {
                 throw new Error('No task-answer admission to reconcile');
             }

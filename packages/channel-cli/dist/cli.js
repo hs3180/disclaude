@@ -2,7 +2,7 @@
 /** Typed, distributable entry point for the channel CLI. */
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { getChatIdValidationError } from './utils/chat-id-validator.js';
 import { assertReadableInteractiveText } from './utils/interactive-text.js';
 import { getCardValidationError, isValidFeishuCard } from './utils/card-validator.js';
@@ -29,6 +29,7 @@ const COMMAND_FLAGS = {
     card_help: ['query', 'component'],
     card_check: ['card', 'card-file'],
     request_private_input: ['actor', 'source', 'workflow', 'workflow-file'],
+    task_question_ask: ['actor', 'source', 'project-root', 'goal', 'question', 'question-file', 'thread-root'],
     send_text: ['text', 'text-file', 'mentions'],
     send_file: ['file'],
     send_card: ['card', 'card-file'],
@@ -144,6 +145,7 @@ function validateInputSources(command, args) {
         send_text: [['text', 'text-file', true]], send_card: [['card', 'card-file', true]],
         card_check: [['card', 'card-file', true]],
         push_to_agent: [['message', 'message-file', true]], request_private_input: [['workflow', 'workflow-file', true]],
+        task_question_ask: [['question', 'question-file', true]],
         send_interactive: [['question', 'question-file', true], ['options', 'options-file', false],
             ['action-prompts', 'action-prompts-file', false]],
     };
@@ -310,6 +312,8 @@ async function execute(command, args, chatId, baseUrl) {
     let filePath;
     let card;
     let workflow;
+    let projectRoot;
+    let goalId;
     let parsedMentions;
     let parsedOptions;
     let parsedActionPrompts;
@@ -356,6 +360,30 @@ async function execute(command, args, chatId, baseUrl) {
             if (!workflow || Array.isArray(workflow) || typeof workflow !== 'object' ||
                 ['command', 'title', 'description'].some(key => typeof workflow?.[key] !== 'string' || !(workflow?.[key]).trim())) {
                 emitFail(command, 'Workflow must be an object with command, title and description');
+                return 1;
+            }
+        }
+        else if (command === 'task_question_ask') {
+            // #5591 G1: the identity fields are only a claim the service verifies
+            // against live Goal bindings; validate their shape here so a malformed
+            // request fails before any network call. Answers never enter this path.
+            projectRoot = arg(args, 'project-root')?.trim();
+            if (!arg(args, 'actor')?.trim() || !arg(args, 'source')?.trim() || !projectRoot) {
+                emitFail(command, 'Missing --actor <open-id>, --source <message-id> or --project-root <absolute path>');
+                return 1;
+            }
+            if (!isAbsolute(projectRoot)) {
+                emitFail(command, '--project-root must be an absolute path');
+                return 1;
+            }
+            goalId = arg(args, 'goal')?.trim() || undefined;
+            if (arg(args, 'goal') !== undefined && !goalId) {
+                emitFail(command, '--goal must be a non-empty Goal id');
+                return 1;
+            }
+            question = readInput(args, 'question', 'question-file');
+            if (!question || !question.trim()) {
+                emitFail(command, 'Missing question content', 'pass --question <string>, --question-file <path>, or pipe question text on stdin');
                 return 1;
             }
         }
@@ -440,8 +468,10 @@ async function execute(command, args, chatId, baseUrl) {
                 : command === 'send_card' ? { ...common, card }
                     : command === 'push_to_agent' ? { chatId, message, ...(runtime ? { runtime } : {}) }
                         : command === 'request_private_input' ? { chatId, actorId: arg(args, 'actor'), sourceMessageId: arg(args, 'source'), workflow }
-                            : { ...common, question, options: parsedOptions, actionPrompts: parsedActionPrompts, title: arg(args, 'title'),
-                                context: arg(args, 'context'), threadRootId, idempotencyKey };
+                            : command === 'task_question_ask' ? { chatId, actorId: arg(args, 'actor'), projectRoot, sourceMessageId: arg(args, 'source'),
+                                question, goalId, threadRootId, replyRootId: parentMessageId }
+                                : { ...common, question, options: parsedOptions, actionPrompts: parsedActionPrompts, title: arg(args, 'title'),
+                                    context: arg(args, 'context'), threadRootId, idempotencyKey };
         emitOk({ command, chatId, dryRun: true, validation: 'local-input', payload, ...(decodedPreview ? { decodedPreview } : {}) });
         return 0;
     }
@@ -472,6 +502,10 @@ async function execute(command, args, chatId, baseUrl) {
             result = await withLogsRedirected(() => mod.request_private_input({ chatId, actorId: arg(args, 'actor'),
                 sourceMessageId: arg(args, 'source'), workflow: workflow }));
         }
+        else if (command === 'task_question_ask') {
+            result = await withLogsRedirected(() => mod.task_question_ask({ chatId, actorId: arg(args, 'actor'), projectRoot: projectRoot,
+                sourceMessageId: arg(args, 'source'), question: question, goalId, threadRootId, replyRootId: parentMessageId }));
+        }
         else if (command === 'push_to_agent') {
             result = await withLogsRedirected(() => mod.push_to_agent({ chatId, message: message, ...(runtime ? { runtime } : {}) }));
         }
@@ -485,7 +519,7 @@ async function execute(command, args, chatId, baseUrl) {
         return 1;
     }
     if (result.success) {
-        emitOk({ command, chatId, result: result.message || 'sent', durationMs: 0, ...(result.actionId ? { actionId: result.actionId } : {}), ...(decodedPreview ? { decodedPreview } : {}) });
+        emitOk({ command, chatId, result: result.message || 'sent', durationMs: 0, ...(result.actionId ? { actionId: result.actionId } : {}), ...(result.questionId ? { questionId: result.questionId } : {}), ...(decodedPreview ? { decodedPreview } : {}) });
         return 0;
     }
     const resultError = result.error || result.message || `${command} returned without success`;
