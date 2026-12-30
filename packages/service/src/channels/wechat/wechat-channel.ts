@@ -34,6 +34,7 @@ import { dirname } from 'node:path';
 import { createHash } from 'node:crypto';
 import { WeChatTypingController } from './typing-controller.js';
 import { emptyWelcomeState, WeChatWelcome } from './welcome.js';
+import { WeChatPendingDeliveryStore, sha256File, type WeChatPendingDelivery } from './pending-delivery.js';
 
 const logger = createLogger('WeChatChannel');
 
@@ -63,6 +64,8 @@ export class WeChatChannel extends BaseChannel<WeChatChannelConfig> {
   private peerIdentityDir?: string;
   private peerIdentityScope = 'shared';
   private welcome?: WeChatWelcome;
+  /** #5788: lazily created; see pendingStore(). */
+  private pendingDeliveries?: WeChatPendingDeliveryStore;
   private releaseAccount?: () => Promise<void>;
   private releaseIdentity?: () => Promise<void>;
   private typing?: WeChatTypingController;
@@ -167,7 +170,16 @@ export class WeChatChannel extends BaseChannel<WeChatChannelConfig> {
 
       this.messageListener = new WeChatMessageListener(this.client, processor, {
         state: session,
-        onContext: (peer, token) => { this.contexts.set(peer, token); this.welcome?.request(peer); },
+        onContext: (peer, token) => {
+          this.contexts.set(peer, token); this.welcome?.request(peer);
+          // #5788: a valid new message from this peer is the only trigger that
+          // may re-send an attachment the platform refused earlier — bounded, after
+          // the fresh context is recorded, never on the rejected turn itself.
+          void this.resendPendingForPeer(peer).catch((error) => {
+            logger.warn({ event: 'attachment_resend', peerHash: createHash('sha256').update(peer).digest('hex').slice(0, 12), outcome: 'failed',
+              errorClass: error instanceof Error ? error.constructor.name : typeof error }, 'WeChat pending attachment re-send aborted');
+          });
+        },
         resolveAttachment: (item, signal) => downloadWeChatMedia(item, path.join(this.config.stateDir ?? path.join(tmpdir(), 'disclaude-wechat', this.id), 'media'), signal),
         checkpoint: store && session ? async (state) => {
           await store.saveSession({ ...state, botId: session.botId, contexts: Object.fromEntries(this.contexts) });
@@ -493,8 +505,122 @@ export class WeChatChannel extends BaseChannel<WeChatChannelConfig> {
           ? 'WeChat attachment CDN upload failed — generation success is NOT attachment delivery'
           : 'WeChat attachment platform send failed — generation success is NOT attachment delivery'
       );
+      // #5788: an artifact the CDN accepted but the platform refused at send is
+      // "completed, pending delivery" — remember it (path + SHA-256 + peer +
+      // classification) so the next valid peer message can re-send it once.
+      // Only the send stage is recorded: a failed upload has no artifact the
+      // platform ever saw, and an expired login must not queue re-sends.
+      if (failedStage === 'send_result' && !(error instanceof WeChatApiError && error.authExpired)) {
+        try {
+          await this.recordPendingDelivery(message.chatId, { filePath, fileName, kind, fileData, error });
+        } catch (ledgerError) {
+          logger.warn({ ...base, stage: 'pending_delivery_record', outcome: 'failed',
+            errorClass: ledgerError instanceof Error ? ledgerError.constructor.name : typeof ledgerError },
+          'WeChat pending-delivery ledger write failed — the artifact is NOT re-sendable by a later peer message');
+        }
+      }
       throw error;
     }
+  }
+
+  /**
+   * #5788: durable ledger of generated-but-refused attachments. Lives in the
+   * account's state dir (same owner-only rule as credentials/contexts) so it
+   * survives a restart; without a configured stateDir it follows the media
+   * dir's per-channel tmp fallback.
+   */
+  private pendingStore(): WeChatPendingDeliveryStore {
+    this.pendingDeliveries ??= new WeChatPendingDeliveryStore(this.config.stateDir ?? path.join(tmpdir(), 'disclaude-wechat', this.id));
+    return this.pendingDeliveries;
+  }
+
+  private async recordPendingDelivery(peer: string, artifact: {
+    filePath: string; fileName: string; kind: 'image' | 'video' | 'file'; fileData: Buffer; error: unknown;
+  }): Promise<WeChatPendingDelivery> {
+    const api = artifact.error instanceof WeChatApiError ? artifact.error : undefined;
+    const entry = await this.pendingStore().record({
+      peer,
+      filePath: artifact.filePath,
+      sha256: sha256File(artifact.fileData),
+      fileName: artifact.fileName,
+      kind: artifact.kind,
+      bytes: artifact.fileData.length,
+      classification: api ? (api.code === -2 ? 'platform_rejected' : 'send_failed') : 'unknown',
+      ...(api && typeof api.code === 'number' ? { apiCode: api.code } : {}),
+      ...(api?.detail?.diagnosticId ? { diagnosticId: api.detail.diagnosticId } : {}),
+    });
+    logger.info({ event: 'attachment_resend', peerHash: createHash('sha256').update(peer).digest('hex').slice(0, 12),
+      stage: 'pending_recorded', outcome: 'recorded', fileName: artifact.fileName, kind: artifact.kind,
+      classification: entry.classification, apiCode: entry.apiCode, diagnosticId: entry.diagnosticId },
+      'WeChat attachment recorded as completed-pending-delivery; a new peer message will re-send it once');
+    return entry;
+  }
+
+  /** Queryable "completed, pending delivery" view (REST/tool surface wires this next). */
+  listPendingDeliveries(peer?: string): Promise<WeChatPendingDelivery[]> {
+    return this.pendingStore().pending(peer);
+  }
+
+  /**
+   * #5788: re-send refused attachments for `peer`, triggered ONLY by a valid
+   * new message from that peer. Bounded: every entry gets at most ONE attempt
+   * (persisted before the attempt, so a crash or restart cannot duplicate it);
+   * the artifact must still exist with the same SHA-256 and size; an expired
+   * login stops the loop. Success = platform accepted (phone receipt is still
+   * unverifiable server-side) and is followed by one short completion notice;
+   * any failure — including an unknown outcome — ends the entry as exhausted
+   * and is never retried automatically.
+   */
+  async resendPendingForPeer(peer: string): Promise<{ resent: number; exhausted: number; stale: number; skipped: number }> {
+    const store = this.pendingStore();
+    const entries = await store.pending(peer);
+    const result = { resent: 0, exhausted: 0, stale: 0, skipped: 0 };
+    for (const entry of entries) {
+      if (entry.attempts >= 1 || !this.client?.hasToken()) { result.skipped++; continue; }
+      const contextToken = this.contexts.get(peer);
+      if (!contextToken) { result.skipped++; continue; }
+      let fileData: Buffer;
+      try { fileData = await fs.promises.readFile(entry.filePath); } catch { fileData = Buffer.alloc(0); }
+      if (!fileData.length || fileData.length !== entry.bytes || sha256File(fileData) !== entry.sha256) {
+        await store.update(entry.id, { status: 'stale', lastError: 'artifact missing or content changed since refusal' });
+        result.stale++;
+        continue;
+      }
+      // Persist the attempt BEFORE sending: a crash mid-send must never become a duplicate after restart.
+      await store.update(entry.id, { attempts: 1, lastAttemptAt: new Date().toISOString() });
+      const base = {
+        event: 'attachment_resend', peerHash: createHash('sha256').update(peer).digest('hex').slice(0, 12),
+        fileName: entry.fileName, kind: entry.kind, bytes: entry.bytes, phoneReceipt: 'unverifiable_server_side', entryId: entry.id,
+      };
+      logger.info({ ...base, stage: 'attempt' }, 'WeChat pending attachment re-send attempt (new peer message)');
+      try {
+        const uploaded = await this.client.uploadMedia({ fileData, fileName: entry.fileName, to: peer, kind: entry.kind });
+        const send = entry.kind === 'image' ? this.client.sendImage : entry.kind === 'video' ? this.client.sendVideo : this.client.sendFile;
+        const sentMessageId = await send.call(this.client, { to: peer, uploaded, fileName: entry.fileName, contextToken });
+        logger.info({ ...base, stage: 'send_result', outcome: 'sent', messageId: typeof sentMessageId === 'string' ? sentMessageId : undefined },
+          'WeChat pending attachment platform result: sent (generation ≠ delivery; phone receipt unverifiable server-side)');
+      } catch (error) {
+        const api = error instanceof WeChatApiError ? error : undefined;
+        await store.update(entry.id, { status: 'exhausted', lastError: error instanceof Error ? error.message : String(error) });
+        result.exhausted++;
+        logger.warn({ ...base, stage: 'send_result', outcome: 'failed', code: api?.code, apiCode: api?.code,
+          errorClass: error instanceof Error ? error.constructor.name : typeof error },
+          'WeChat pending attachment re-send failed — entry exhausted, not retried automatically');
+        if (api?.authExpired) { break; }
+        continue;
+      }
+      await store.update(entry.id, { status: 'delivered' });
+      result.resent++;
+      // One short completion notice so the peer knows what just arrived; its own
+      // failure never undoes the delivered attachment and is not retried.
+      try {
+        await this.client.sendText({ to: peer, contextToken, content: `Earlier attachment now delivered: ${entry.fileName}` });
+      } catch (error) {
+        logger.warn({ ...base, stage: 'notice_result', outcome: 'failed', errorClass: error instanceof Error ? error.constructor.name : typeof error },
+          'WeChat pending attachment delivered but the completion notice was not sent');
+      }
+    }
+    return result;
   }
 
   /**

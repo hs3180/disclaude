@@ -9,7 +9,10 @@
  
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { writeFileSync, unlinkSync } from 'node:fs';
+import { writeFileSync, unlinkSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { WeChatChannel } from './wechat-channel.js';
 import { WeChatApiError } from './api-client.js';
 
@@ -545,5 +548,116 @@ describe('attachment delivery ledger (Issue #5719 / T-102)', () => {
     } finally {
       unlinkSync(tmpFile);
     }
+  });
+});
+
+describe('completed-pending-delivery ledger (Issue #5788 / T-140)', () => {
+  let stateDir: string;
+  const tmpFiles: string[] = [];
+  const readyWithState = () => {
+    const channel = new WeChatChannel({ token: 'test-token', stateDir });
+    (channel as any).contexts.set('user-123', 'ctx-video');
+    return channel;
+  };
+  const refusedClient = (sendVideo = vi.fn().mockRejectedValue(new WeChatApiError(-2, { errmsg: 'prepare failed', diagnosticId: 'diag-7' }))) => ({
+    uploadMedia: vi.fn().mockResolvedValue({ media: { encrypt_query_param: 'cdn' }, size: 13, encryptedSize: 16 }),
+    sendVideo, sendText: vi.fn().mockResolvedValue(undefined), hasToken: mockHasToken,
+  });
+  const writeTmp = (name: string, data: string) => {
+    const file = join(stateDir, name); writeFileSync(file, Buffer.from(data)); tmpFiles.push(file); return file;
+  };
+  beforeEach(() => {
+    vi.clearAllMocks(); mockHasToken.mockReturnValue(true);
+    stateDir = mkdtempSync(join(tmpdir(), 'wechat-t140-'));
+  });
+  afterEach(() => { for (const f of tmpFiles.splice(0)) { try { unlinkSync(f); } catch { /* removed by test */ } } rmSync(stateDir, { recursive: true, force: true }); });
+
+  it('records a platform -2 refusal at send as pending (path+sha256+peer+classification+diag), then rethrows', async () => {
+    const channel = readyWithState();
+    (channel as any).client = refusedClient();
+    const file = writeTmp('clip.mp4', 'fake-mp4-body');
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: file })).rejects.toThrow('WeChat message NOT sent');
+    const pending = await channel.listPendingDeliveries('user-123');
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({ peer: 'user-123', filePath: file, fileName: 'clip.mp4', kind: 'video', bytes: 13,
+      classification: 'platform_rejected', apiCode: -2, diagnosticId: 'diag-7', attempts: 0, status: 'pending' });
+    expect(pending[0].sha256).toBe(createHash('sha256').update('fake-mp4-body').digest('hex'));
+    // Ledger rows stay peer-hashed (#5719 redaction rule).
+    const rows = mockLogger.info.mock.calls.map(([r]: any[]) => r).filter((r: any) => r?.event === 'attachment_resend');
+    expect(rows.some((r: any) => r.stage === 'pending_recorded' && r.classification === 'platform_rejected')).toBe(true);
+    for (const row of rows) { expect(JSON.stringify(row)).not.toContain('user-123'); }
+  });
+
+  it('an expired login at send is never recorded as pending — re-login, not re-send', async () => {
+    const channel = readyWithState();
+    (channel as any).client = refusedClient(vi.fn().mockRejectedValue(new WeChatApiError(-14)));
+    const file = writeTmp('auth.mp4', 'fake-mp4-body');
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: file })).rejects.toThrow('login expired');
+    expect(await channel.listPendingDeliveries('user-123')).toHaveLength(0);
+  });
+
+  it('a new peer message re-sends a refused artifact exactly once, then a short notice; restart cannot duplicate it', async () => {
+    const channel = readyWithState();
+    (channel as any).client = refusedClient();
+    const file = writeTmp('resend.mp4', 'fake-mp4-body');
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: file })).rejects.toThrow('NOT sent');
+    // Peer sends a new message → fresh context → bounded re-send.
+    const sendVideo = vi.fn().mockResolvedValue('re-1');
+    const client = { ...refusedClient(sendVideo) };
+    (channel as any).client = client;
+    expect(await channel.resendPendingForPeer('user-123')).toEqual({ resent: 1, exhausted: 0, stale: 0, skipped: 0 });
+    expect(client.uploadMedia).toHaveBeenCalledTimes(1);
+    expect(sendVideo).toHaveBeenCalledTimes(1);
+    expect(sendVideo.mock.calls[0][0]).toMatchObject({ to: 'user-123', contextToken: 'ctx-video' });
+    expect(client.sendText).toHaveBeenCalledTimes(1);
+    expect(client.sendText.mock.calls[0][0].content).toContain('resend.mp4');
+    expect((await channel.listPendingDeliveries('user-123'))).toHaveLength(0);
+    // Same process: nothing left to send. New process (restart, same state dir): the delivered
+    // terminal state is on disk, so a repeat inbound still cannot re-send.
+    expect(await channel.resendPendingForPeer('user-123')).toEqual({ resent: 0, exhausted: 0, stale: 0, skipped: 0 });
+    const restarted = readyWithState(); (restarted as any).client = client;
+    expect(await restarted.resendPendingForPeer('user-123')).toEqual({ resent: 0, exhausted: 0, stale: 0, skipped: 0 });
+    expect(sendVideo).toHaveBeenCalledTimes(1);
+  });
+
+  it('an artifact whose content changed since the refusal is marked stale and is not sent', async () => {
+    const channel = readyWithState();
+    (channel as any).client = refusedClient();
+    const file = writeTmp('stale.mp4', 'original-body');
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: file })).rejects.toThrow();
+    writeFileSync(file, Buffer.from('tampered-body'));
+    const client = { ...refusedClient(vi.fn().mockResolvedValue('x')) };
+    (channel as any).client = client;
+    expect(await channel.resendPendingForPeer('user-123')).toEqual({ resent: 0, exhausted: 0, stale: 1, skipped: 0 });
+    expect(client.uploadMedia).not.toHaveBeenCalled();
+    expect(await channel.listPendingDeliveries('user-123')).toHaveLength(0);
+  });
+
+  it('a failed or unknown re-send outcome exhausts the entry — never retried automatically', async () => {
+    const channel = readyWithState();
+    (channel as any).client = refusedClient();
+    const file = writeTmp('exh.mp4', 'fake-mp4-body');
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: file })).rejects.toThrow();
+    const sendVideo = vi.fn().mockRejectedValue(new Error('stage=send, reason=timeout'));
+    const client = { ...refusedClient(sendVideo) };
+    (channel as any).client = client;
+    expect(await channel.resendPendingForPeer('user-123')).toEqual({ resent: 0, exhausted: 1, stale: 0, skipped: 0 });
+    expect(await channel.resendPendingForPeer('user-123')).toEqual({ resent: 0, exhausted: 0, stale: 0, skipped: 0 });
+    expect(sendVideo).toHaveBeenCalledTimes(1);
+    expect(client.sendText).not.toHaveBeenCalled();
+    const { WeChatPendingDeliveryStore } = await import('./pending-delivery.js');
+    const [entry] = await new WeChatPendingDeliveryStore(stateDir).load();
+    expect(entry.status).toBe('exhausted');
+    expect(entry.attempts).toBe(1);
+    expect(entry.lastError).toContain('timeout');
+  });
+
+  it('a failed ledger write never masks the delivery rejection', async () => {
+    const channel = readyWithState();
+    (channel as any).client = refusedClient();
+    const file = writeTmp('ledger.mp4', 'fake-mp4-body');
+    writeFileSync(join(stateDir, 'pending-delivery.json'), '{not json');
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: file })).rejects.toThrow('WeChat message NOT sent');
+    expect(mockLogger.warn.mock.calls.some(([r]: any[]) => r?.stage === 'pending_delivery_record')).toBe(true);
   });
 });
