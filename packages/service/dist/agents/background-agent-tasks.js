@@ -42,11 +42,11 @@ export class BackgroundAgentTasks {
             if (existing.admission) {
                 return await existing.admission;
             }
-            if (!existing.id) {
+            if (!existing.id || !existing.native) {
                 throw new Error('Background admission did not complete');
             }
-            const { id } = existing;
-            return { id, stop: () => { }, completion: this.options.outbox.get(id).then(async (record) => {
+            const { id, native } = existing;
+            return { id, native, stop: () => { }, completion: this.options.outbox.get(id).then(async (record) => {
                     if (!record) {
                         throw new Error('Existing background task needs result reconciliation; work was not repeated');
                     }
@@ -96,6 +96,7 @@ export class BackgroundAgentTasks {
             throw error;
         }
         entry.id = task.id;
+        entry.native = task.completion;
         entry.stopNative = task.stop;
         const completion = (async () => {
             try {
@@ -142,7 +143,7 @@ export class BackgroundAgentTasks {
         })();
         this.track(completion);
         const stop = () => { entry.stopped = true; task.stop(); };
-        return { id: task.id, completion, stop };
+        return { id: task.id, native: task.completion, completion, stop };
     }
     isBusy(chatId) { return [...this.operations.values()].some(entry => entry.chatId === chatId && entry.busy); }
     stopForParent(chatId, threadRootId) {

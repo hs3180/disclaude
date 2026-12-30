@@ -4,6 +4,7 @@
  * Handles welcome messages for new chats and group joins.
  * Issue #463: Send welcome message on first private chat
  * Issue #676: Send help message when users join a group
+ * Issue #5761: Human joins no longer trigger an automatic message (/help is manual)
  * Issue #694: Extracted from feishu-channel.ts
  *
  * Migrated to @disclaude/service (Issue #1040)
@@ -90,8 +91,8 @@ export class WelcomeHandler {
         if (!userIds.length) {
             return;
         }
-        logger.info({ chatId: event.chat_id, userCount: userIds.length }, 'New users joined group, sending help message');
-        await this.welcomeService.handleUserJoinedGroup(event.chat_id, CHAT_TYPE_FROM_MEMBER_ADDED, userIds);
+        logger.debug({ chatId: event.chat_id, userCount: userIds.length }, 'Users joined group; no automatic message (#5761)');
+        await this.welcomeService.handleUserJoinedGroup(event.chat_id, CHAT_TYPE_FROM_MEMBER_ADDED);
     }
     /**
      * Handle chat member added event.
@@ -119,10 +120,9 @@ export class WelcomeHandler {
             await this.welcomeService.handleBotAddedToGroup(event.chat_id, CHAT_TYPE_FROM_MEMBER_ADDED);
         }
         else if (userMembers.length > 0) {
-            // Users joined a group that already has the bot -> send help message
-            logger.info({ chatId: event.chat_id, userCount: userMembers.length }, 'New users joined group, sending help message');
-            const userIds = userMembers.map((m) => m.member_id);
-            await this.welcomeService.handleUserJoinedGroup(event.chat_id, CHAT_TYPE_FROM_MEMBER_ADDED, userIds);
+            // Users joined a group that already has the bot -> no automatic message (#5761)
+            logger.debug({ chatId: event.chat_id, userCount: userMembers.length }, 'Users joined group; no automatic message (#5761)');
+            await this.welcomeService.handleUserJoinedGroup(event.chat_id, CHAT_TYPE_FROM_MEMBER_ADDED);
         }
     }
 }

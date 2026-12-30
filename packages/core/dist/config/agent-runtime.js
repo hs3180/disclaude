@@ -16,6 +16,7 @@ export const SWITCHABLE_BACKENDS = [
     'codex',
     'dsh',
     'miniswe',
+    'agy',
 ];
 /** Codex/ChatGPT model identifier shape (mirrors runtime config validation). */
 const CODEX_MODEL_ID = /^gpt-\d+(?:[.-].+)/i;
@@ -55,6 +56,10 @@ export function backendLlmCompatibility(backend, binding) {
             return binding.apiProtocol && binding.apiBaseUrl
                 ? { ok: true }
                 : { ok: false, reason: 'the miniswe backend requires an llm api with both protocol and baseUrl (endpoint/model/credentials live on the bound llm)' };
+        case 'agy':
+            // #5807: Antigravity owns its Google sign-in and quota in an isolated
+            // HOME; the bound llm connection (if any) is never sent to Google.
+            return { ok: true };
     }
 }
 /**
@@ -186,7 +191,7 @@ export function validateAgentRuntimes(agents, options = {}) {
         }
         const preset = raw;
         if (!VALID_BACKENDS.has(preset.agentBackend)) {
-            errors.push(`agents.${name}.agentBackend must be one of: claude, pi, codex, dsh, miniswe`);
+            errors.push(`agents.${name}.agentBackend must be one of: claude, pi, codex, dsh, miniswe, agy`);
         }
         if (typeof preset.model !== 'string' ||
             (!options.allowUnconfiguredModel && !preset.model.trim())) {

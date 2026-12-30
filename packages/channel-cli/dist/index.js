@@ -11,4 +11,5 @@ export { transformCardTables } from './utils/table-converter.js';
 export { resolveCardImages } from './utils/card-image-resolver.js';
 export { getChatIdValidationError } from './utils/chat-id-validator.js';
 export { request_private_input } from './tools/request-private-input.js';
+export { agent_task_start, agent_task_result, agent_task_stop } from './tools/agent-task.js';
 export { task_question_ask } from './tools/task-question-ask.js';

@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.35] - 2026-12-30
+
+### Added
+
+- Antigravity CLI (`agy`) agent backend (#5807; #5811): `agentBackend: agy`
+  drives the real interactive `agy` TUI over a pty and reads replies
+  incrementally from agy's transcript and conversation store, with
+  `--conversation` continuation, per-turn and idle timeouts, cancel,
+  429/quota failure mapping with reset information, model validation before
+  launch and cumulative usage accounting. agy's own tools stay available
+  under `--mode auto`; disclaude tools are exposed through a stdio MCP
+  `tools` server (`mcp_tools_<name>`), approval prompts and `ask_question`
+  become interactive Feishu cards with fail-closed timeouts, and a headless
+  stream-json transport remains as the fallback. Messages are capped at
+  192 KB; larger context is seeded into the conversation store before
+  `--conversation`. agy is subscription-backed and needs no `llms.*.api`
+  binding.
+- Harness commands `disclaude harness install|doctor|login agy`:
+  sha512-verified download from Google's official release manifest into a
+  private managed copy with auto-update disabled (minimum agy 1.5.19; the
+  manifest version wins over the repo pin 1.5.22, override with
+  `DISCLAUDE_HARNESS_AGY_VERSION`), `agy acp --login` sign-in link with the
+  code pasted over stdin, and `agy models` / `agy usage` probes. The OAuth
+  token is file-backed inside an isolated HOME (`agents.<name>.agy.home` or
+  `DISCLAUDE_AGY_HOME`) and is only checked for existence — never read,
+  copied or logged.
+- Authenticated entry for independent subtask execution (#5549; #5770):
+  `disclaude channel agent_task_start|agent_task_result|agent_task_stop`,
+  the `agent-task` skill and `POST /api/agent-tasks{,/result,/stop}`.
+  Identity (actor, source, thread, Project) comes only from the chat's
+  active verified human turn — identity keys in the request are rejected —
+  the working directory is a Project-relative realpath-checked path with no
+  shared-workspace fallback, and results are bounded by the subtask's own
+  native turn. The routes answer 503 when no API token is configured.
+
+### Changed
+
+- Startup order: the REST API listens and publishes its address and token
+  before any channel or the scheduler starts, and a startup gate refuses
+  stale or mismatched published credentials before channels accept inbound
+  traffic (#5775; #5776).
+- The channel API token is published at startup and the service's current
+  `DISCLAUDE_API_BASE_URL` / `DISCLAUDE_API_TOKEN` are mirrored into every
+  agent child at the spawn boundary, so `channel` CLI calls from children
+  spawned before the HTTP API binds no longer fail with 401 (#5789; #5808).
+- A text supplement that arrives after an attachment turn is queued but
+  before its first SDK event is retried once as a live steer when that first
+  event arrives; an explicit backend rejection leaves it queued as its own
+  turn as before (#5758; #5759).
+
+### Removed
+
+- Stop posting the welcome/help message when a human member joins a group the
+  bot is already in (#676 behavior); `/help` remains the explicit way to get
+  the introduction. The first-contact welcome when the bot is added to a
+  group is unchanged (#5761; #5764).
+
 ## [0.6.34] - 2026-12-29
 
 ### Added

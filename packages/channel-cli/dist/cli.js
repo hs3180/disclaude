@@ -29,6 +29,11 @@ const COMMAND_FLAGS = {
     card_help: ['query', 'component'],
     card_check: ['card', 'card-file'],
     request_private_input: ['actor', 'source', 'workflow', 'workflow-file'],
+    // Issue #5549: no identity flag by design — the service reads actor/source/thread
+    // from the chat's active verified turn; `--actor`/`--source` are rejected as unknown.
+    agent_task_start: ['task', 'task-file', 'dir', 'operation-id'],
+    agent_task_result: ['id', 'wait'],
+    agent_task_stop: ['id'],
     task_question_ask: ['actor', 'source', 'project-root', 'goal', 'question', 'question-file', 'thread-root'],
     send_text: ['text', 'text-file', 'mentions'],
     send_file: ['file'],
@@ -145,6 +150,7 @@ function validateInputSources(command, args) {
         send_text: [['text', 'text-file', true]], send_card: [['card', 'card-file', true]],
         card_check: [['card', 'card-file', true]],
         push_to_agent: [['message', 'message-file', true]], request_private_input: [['workflow', 'workflow-file', true]],
+        agent_task_start: [['task', 'task-file', true]],
         task_question_ask: [['question', 'question-file', true]],
         send_interactive: [['question', 'question-file', true], ['options', 'options-file', false],
             ['action-prompts', 'action-prompts-file', false]],
@@ -317,6 +323,11 @@ async function execute(command, args, chatId, baseUrl) {
     let parsedMentions;
     let parsedOptions;
     let parsedActionPrompts;
+    let task;
+    let workingDirectory;
+    let operationId;
+    let taskId;
+    let wait;
     try {
         validateInputSources(command, args);
         if (command === 'send_text') {
@@ -399,6 +410,37 @@ async function execute(command, args, chatId, baseUrl) {
                 return 1;
             }
         }
+        else if (command === 'agent_task_start') {
+            task = readInput(args, 'task', 'task-file');
+            if (!task?.trim()) {
+                emitFail(command, 'Missing task content', 'pass --task <string>, --task-file <path>, or pipe the task on stdin');
+                return 1;
+            }
+            workingDirectory = arg(args, 'dir')?.trim();
+            if (!workingDirectory) {
+                emitFail(command, 'Missing required option --dir <relative-path>', 'pass --dir with a path relative to the chat\'s Project directory; absolute paths and shared-workspace fallbacks are rejected by the service');
+                return 1;
+            }
+            operationId = arg(args, 'operation-id')?.trim();
+            if (!operationId) {
+                emitFail(command, 'Missing required option --operation-id <id>', 'pass a stable key (e.g. "subtask:<origin message id>") so a retried call does not start a second run');
+                return 1;
+            }
+        }
+        else if (command === 'agent_task_result' || command === 'agent_task_stop') {
+            taskId = arg(args, 'id')?.trim();
+            if (!taskId) {
+                emitFail(command, 'Missing required option --id <task-id>', 'pass the id returned by agent_task_start');
+                return 1;
+            }
+            if (command === 'agent_task_result' && arg(args, 'wait') !== undefined) {
+                const rawWait = arg(args, 'wait');
+                wait = Number(rawWait);
+                if (!rawWait.trim() || !Number.isFinite(wait) || wait < 0) {
+                    throw new Error('--wait must be a non-negative number of seconds');
+                }
+            }
+        }
         else {
             question = readInput(args, 'question', 'question-file');
             if (!question || !question.trim()) {
@@ -468,10 +510,13 @@ async function execute(command, args, chatId, baseUrl) {
                 : command === 'send_card' ? { ...common, card }
                     : command === 'push_to_agent' ? { chatId, message, ...(runtime ? { runtime } : {}) }
                         : command === 'request_private_input' ? { chatId, actorId: arg(args, 'actor'), sourceMessageId: arg(args, 'source'), workflow }
-                            : command === 'task_question_ask' ? { chatId, actorId: arg(args, 'actor'), projectRoot, sourceMessageId: arg(args, 'source'),
-                                question, goalId, threadRootId, replyRootId: parentMessageId }
-                                : { ...common, question, options: parsedOptions, actionPrompts: parsedActionPrompts, title: arg(args, 'title'),
-                                    context: arg(args, 'context'), threadRootId, idempotencyKey };
+                            : command === 'agent_task_start' ? { chatId, task, workingDirectory, operationId }
+                                : command === 'agent_task_result' ? { chatId, id: taskId, ...(wait === undefined ? {} : { wait }) }
+                                    : command === 'agent_task_stop' ? { chatId, id: taskId }
+                                        : command === 'task_question_ask' ? { chatId, actorId: arg(args, 'actor'), projectRoot, sourceMessageId: arg(args, 'source'),
+                                            question, goalId, threadRootId, replyRootId: parentMessageId }
+                                            : { ...common, question, options: parsedOptions, actionPrompts: parsedActionPrompts, title: arg(args, 'title'),
+                                                context: arg(args, 'context'), threadRootId, idempotencyKey };
         emitOk({ command, chatId, dryRun: true, validation: 'local-input', payload, ...(decodedPreview ? { decodedPreview } : {}) });
         return 0;
     }
@@ -509,6 +554,15 @@ async function execute(command, args, chatId, baseUrl) {
         else if (command === 'push_to_agent') {
             result = await withLogsRedirected(() => mod.push_to_agent({ chatId, message: message, ...(runtime ? { runtime } : {}) }));
         }
+        else if (command === 'agent_task_start') {
+            result = await withLogsRedirected(() => mod.agent_task_start({ chatId, task: task, workingDirectory: workingDirectory, operationId: operationId }));
+        }
+        else if (command === 'agent_task_result') {
+            result = await withLogsRedirected(() => mod.agent_task_result({ chatId, id: taskId, ...(wait === undefined ? {} : { wait }) }));
+        }
+        else if (command === 'agent_task_stop') {
+            result = await withLogsRedirected(() => mod.agent_task_stop({ chatId, id: taskId }));
+        }
         else {
             result = await withLogsRedirected(() => mod.send_interactive({ question: question, options: parsedOptions, title: arg(args, 'title'), context: arg(args, 'context'), actionPrompts: parsedActionPrompts, chatId, parentMessageId, threadRootId, idempotencyKey }));
         }
@@ -519,7 +573,7 @@ async function execute(command, args, chatId, baseUrl) {
         return 1;
     }
     if (result.success) {
-        emitOk({ command, chatId, result: result.message || 'sent', durationMs: 0, ...(result.actionId ? { actionId: result.actionId } : {}), ...(result.questionId ? { questionId: result.questionId } : {}), ...(decodedPreview ? { decodedPreview } : {}) });
+        emitOk({ command, chatId, result: result.message || 'sent', durationMs: 0, ...(result.actionId ? { actionId: result.actionId } : {}), ...(result.questionId ? { questionId: result.questionId } : {}), ...(result.task ? { task: result.task } : {}), ...(decodedPreview ? { decodedPreview } : {}) });
         return 0;
     }
     const resultError = result.error || result.message || `${command} returned without success`;

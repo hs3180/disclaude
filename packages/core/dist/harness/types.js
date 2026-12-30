@@ -51,7 +51,7 @@ export function createDefaultRunner(env = process.env, execFile = promisify(exec
                     timeout: options.timeoutMs ?? 120_000,
                     maxBuffer: 16 * 1024 * 1024,
                     encoding: 'utf8',
-                    env: sanitizeChildEnv(env),
+                    env: sanitizeChildEnv(options.env ?? env),
                 }));
                 return { code: 0, stdout: stdout ?? '', stderr: stderr ?? '' };
             }

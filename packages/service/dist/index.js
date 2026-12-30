@@ -41,6 +41,8 @@ export { AgentTaskRunner } from './agents/agent-task-runner.js';
 // Issue #5603: shared read-only history backend for the CLI subcommand and REST route.
 export { queryChatHistory } from './history/history-query.js';
 export { BackgroundAgentTasks } from './agents/background-agent-tasks.js';
+// Issue #5549: the CLI + built-in skill entry for explicit subtasks outside any Goal loop or board.
+export { AgentTaskEntry, AgentTaskEntryError } from './agents/agent-task-entry.js';
 export { NativeGoalExecutor } from './agents/native-goal-executor.js';
 export { ChatAgent } from './agents/chat-agent.js';
 // Channel Lifecycle Manager (Issue #1594 Phase 2)

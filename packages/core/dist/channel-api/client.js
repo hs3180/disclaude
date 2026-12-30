@@ -78,6 +78,11 @@ const ROUTES = {
     sendMessage: { method: 'POST', path: '/api/send-message' },
     sendCard: { method: 'POST', path: '/api/send-card' },
     requestPrivateInput: { method: 'POST', path: '/api/private-workflows' },
+    // Issue #5549: standalone subtask entry. `agentTaskResult` may wait (up to an hour)
+    // for the native turn to settle, so its caller passes an explicit timeoutMs.
+    agentTaskStart: { method: 'POST', path: '/api/agent-tasks' },
+    agentTaskResult: { method: 'POST', path: '/api/agent-tasks/result' },
+    agentTaskStop: { method: 'POST', path: '/api/agent-tasks/stop' },
     // #5591 G1: the ask half of a task question; answers never travel through REST.
     askTaskQuestion: { method: 'POST', path: '/api/task-questions' },
     uploadFile: { method: 'POST', path: '/api/upload-file', timeoutMs: DEFAULT_UPLOAD_TIMEOUT_MS },

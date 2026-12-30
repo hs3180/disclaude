@@ -208,7 +208,6 @@ export const FEISHU_WIRED_DESCRIPTOR = {
         };
         const welcomeService = new WelcomeService({
             generateWelcomeMessage,
-            generateHelpMessage: generateWelcomeMessage,
             sendMessage: async (chatId, text) => {
                 await feishuChannel.sendMessage({ chatId, type: 'text', text });
             },
