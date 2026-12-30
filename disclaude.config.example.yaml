@@ -88,11 +88,12 @@ agents:
   #     timeoutMs: 900000 # per-turn wall-clock timeout
   #     idleTimeoutMs: 240000 # silent-turn idle timeout
   #     turnStallMs: 10000 # DONE transcript wait when the screen is untrusted
-  #     spareCount: 1 # 0..3 pre-started TUI spares
+  #     spareCount: 0 # 0..3 pre-started idle TUI spares (default 0: opt-in)
   #     spareTtlMs: 600000
   #     keepConversationMs: 86400000 # continuation record retention (24 h)
   #     maxConversations: 32
   #     mcpTools: true # expose disclaude host tools through the `tools` MCP server
+  #     seedOversizedReplay: false # opt-in: seed >180 KB replays into agy's SQLite store
   #     # binary: /absolute/path/to/agy
   #     # home: /absolute/path/to/isolated-agy-home
 

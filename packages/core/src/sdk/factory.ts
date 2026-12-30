@@ -104,6 +104,9 @@ function agyOptions(
       ? { maxConversations: block.maxConversations }
       : {}),
     ...(block?.mcpTools !== undefined ? { mcpTools: block.mcpTools } : {}),
+    ...(block?.seedOversizedReplay !== undefined
+      ? { seedOversizedReplay: block.seedOversizedReplay }
+      : {}),
   };
 }
 
@@ -121,11 +124,12 @@ function providerCacheKey(type: ProviderType, settings?: AgentConfig): string {
       idleTimeoutMs: options.idleTimeoutMs ?? 240_000,
       turnStallMs: options.turnStallMs ?? 10_000,
       approvalPolicy: options.approvalPolicy ?? 'ask',
-      spareCount: options.spareCount ?? 1,
+      spareCount: options.spareCount ?? 0,
       spareTtlMs: options.spareTtlMs ?? 600_000,
       maxConversations: options.maxConversations ?? 32,
       keepConversationMs: options.keepConversationMs ?? 86_400_000,
       mcpTools: options.mcpTools ?? true,
+      seedOversizedReplay: options.seedOversizedReplay ?? false,
     });
   }
   if (type === 'miniswe') {

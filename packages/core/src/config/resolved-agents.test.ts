@@ -1265,3 +1265,27 @@ describe('per-runtime model pin', () => {
     );
   });
 });
+
+describe('agy settings validation', () => {
+  it('accepts seedOversizedReplay boolean and rejects non-boolean values', () => {
+    const valid = configuration();
+    valid.agents!.agy = {
+      llm: 'daily',
+      agy: { spareCount: 0, seedOversizedReplay: true },
+    };
+    const ok = resolveConfiguredAgents(valid);
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.presets.agy.agy).toMatchObject({ spareCount: 0, seedOversizedReplay: true });
+    }
+
+    const invalid = configuration();
+    invalid.agents!.agy = {
+      llm: 'daily',
+      agy: { seedOversizedReplay: 'yes' as never },
+    };
+    const bad = resolveConfiguredAgents(invalid);
+    expect(bad.ok).toBe(false);
+    expect(bad.ok ? [] : bad.errors).toContain('agents.agy.agy.seedOversizedReplay must be a boolean');
+  });
+});

@@ -485,6 +485,20 @@ describe('agy login (`agy acp --login`)', () => {
     expect(existsSync(join(home, '.gemini', 'antigravity-cli'))).toBe(true);
   });
 
+  it('keeps waiting for the code once the link is out, past startTimeoutMs', async () => {
+    // A human signing in with Google takes longer than the start timeout; the
+    // start timer only guards "no link yet" and must not cut the wait short.
+    const root = tempDir();
+    const binary = installFakeLoginBinary(join(root, 'install'));
+    const result = await runAgyLogin(binary, join(root, 'home'), {
+      env: { HOME: join(root, 'user'), PATH: process.env.PATH },
+      askCode: () => new Promise((resolve) => setTimeout(() => resolve('good-code'), 1_500)),
+      startTimeoutMs: 1_000,
+      finishTimeoutMs: 5_000,
+    });
+    expect(result).toEqual({ ok: true });
+  });
+
   it('reports invalid_grant, missing codes, old agy and timeouts', async () => {
     const root = tempDir();
     const binary = installFakeLoginBinary(join(root, 'install'));

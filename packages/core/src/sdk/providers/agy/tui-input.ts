@@ -353,8 +353,8 @@ export function agyTuiArgs(options: AgyTuiArgsOptions): string[] {
 
 /**
  * Environment for one agy process: isolated HOME (with its file token
- * storage), terminal type, auto-update disabled, and aggressive compaction
- * left at agy's default scaling override used by Magpie.
+ * storage), terminal type, and auto-update disabled. Leaves agy's own
+ * compaction behavior untouched unless explicitly overridden by the caller.
  */
 export function agyTuiEnv(
   home: string,
@@ -376,9 +376,6 @@ export function agyTuiEnv(
   env.TERM = 'xterm-256color';
   if (!Object.keys(parent).some((key) => key.toUpperCase() === 'AGY_CLI_DISABLE_AUTO_UPDATE')) {
     env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
-  }
-  if (!Object.keys(parent).some((key) => key.toUpperCase() === 'AGY_CLI_AUTO_COMPACT_OVERRIDE')) {
-    env.AGY_CLI_AUTO_COMPACT_OVERRIDE = '100%';
   }
   return env;
 }

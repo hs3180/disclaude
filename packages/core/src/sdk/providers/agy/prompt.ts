@@ -5,9 +5,9 @@
  *  - text blocks are joined; images are written to a private temp directory
  *    and referenced by absolute path, which agy reads as attachments when the
  *    paths are pasted alongside the prompt (at most 20 paths per paste);
- *  - the text goes through {@link cloakUser} (turned-away lines reworded)
- *    and {@link defuseSlashCommands} (U+2060 after `/command` words so agy
- *    does not expand them);
+ *  - the text goes through {@link defuseSlashCommands} (U+2060 after
+ *    `/command` words so agy does not expand them as CLI commands) without
+ *    rewriting user prose;
  *  - optional continuationContext is prepended only when starting a fresh
  *    conversation;
  *  - agy's input holds at most 192 KB, so text is split into ≤180 KB chunks
@@ -19,7 +19,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ContentBlock, UserInput } from '../../types.js';
-import { cloakUser, defuseSlashCommands, DEFAULT_SLASH_COMMANDS } from './cloak.js';
+import { defuseSlashCommands, DEFAULT_SLASH_COMMANDS } from './cloak.js';
 
 /** agy refuses inputs above 192 KB. */
 export const AGY_MAX_MESSAGE_BYTES = 192_000;
@@ -49,7 +49,7 @@ export interface StagedAttachment {
 }
 
 export interface PreparedPrompt {
-  /** Logical prompt text that was handed to agy (after cloaking/defusing). */
+  /** Logical prompt text that was handed to agy (after slash-defusing). */
   text: string;
   /** Text chunks to paste in order, each within the input budget. */
   chunks: string[];
@@ -163,7 +163,7 @@ export interface PreparePromptOptions {
 
 /**
  * The exact text handed to agy for one UserInput (text blocks joined,
- * replay/continuation prepended, cloaked, slash-defused and paste-sanitized).
+ * replay/continuation prepended, slash-defused and paste-sanitized).
  * Does not touch the filesystem; throws PromptTooLargeError above 192 KB.
  */
 export function preparePromptText(
@@ -186,7 +186,6 @@ export function preparePromptText(
   if (options.continuationContext) {
     text = `${options.continuationContext}\n\n${text}`;
   }
-  text = cloakUser(text);
   text = defuseSlashCommands(text, options.slashCommands ?? DEFAULT_SLASH_COMMANDS);
   text = sanitizeForPaste(text);
   const bytes = byteLength(text);
