@@ -32,6 +32,11 @@ const COMMAND_FLAGS: Record<string, string[]> = {
   card_help: ['query', 'component'],
   card_check: ['card', 'card-file'],
   request_private_input: ['actor', 'source', 'workflow', 'workflow-file'],
+  // Issue #5549: no identity flag by design — the service reads actor/source/thread
+  // from the chat's active verified turn; `--actor`/`--source` are rejected as unknown.
+  agent_task_start: ['task', 'task-file', 'dir', 'operation-id'],
+  agent_task_result: ['id', 'wait'],
+  agent_task_stop: ['id'],
   task_question_ask: ['actor', 'source', 'project-root', 'goal', 'question', 'question-file', 'thread-root'],
   send_text: ['text', 'text-file', 'mentions'],
   send_file: ['file'],
@@ -47,7 +52,7 @@ export const HELP = CHANNEL_CLI_HELP;
 
 type Args = { _: string[]; [key: string]: string | string[] | undefined };
 type ToolResult = {
-  success?: boolean; error?: string; message?: string; actionId?: string; questionId?: string; diagnostic?: unknown;
+  success?: boolean; error?: string; message?: string; actionId?: string; questionId?: string; diagnostic?: unknown; task?: Record<string, unknown>;
   /** Machine-readable delivery conclusion (Issue #5782); present on send results only. */
   deliveryStatus?: 'sent' | 'not_sent' | 'unknown';
 };
@@ -129,6 +134,7 @@ function validateInputSources(command: string, args: Args): void {
     send_text: [['text', 'text-file', true]], send_card: [['card', 'card-file', true]],
     card_check: [['card', 'card-file', true]],
     push_to_agent: [['message', 'message-file', true]], request_private_input: [['workflow', 'workflow-file', true]],
+    agent_task_start: [['task', 'task-file', true]],
     task_question_ask: [['question', 'question-file', true]],
     send_interactive: [['question', 'question-file', true], ['options', 'options-file', false],
       ['action-prompts', 'action-prompts-file', false]],
@@ -252,6 +258,11 @@ async function execute(command: string, args: Args, chatId: string, baseUrl: str
   let parsedMentions: Array<{ openId: string; name?: string }> | undefined;
   let parsedOptions: InteractiveOption[] | undefined;
   let parsedActionPrompts: ActionPromptMap | undefined;
+  let task: string | undefined;
+  let workingDirectory: string | undefined;
+  let operationId: string | undefined;
+  let taskId: string | undefined;
+  let wait: number | undefined;
   try {
     validateInputSources(command, args);
     if (command === 'send_text') {
@@ -296,6 +307,21 @@ async function execute(command: string, args: Args, chatId: string, baseUrl: str
       runtime = parseJson<Record<string, string>>(arg(args, 'runtime'), 'runtime');
       if (runtime && (Array.isArray(runtime) || Object.keys(runtime).some(key => !['harness', 'model', 'reasoningEffort'].includes(key)))) {
         emitFail(command, 'runtime must be an object declaring harness/model/reasoningEffort only'); return 1;
+      }
+    } else if (command === 'agent_task_start') {
+      task = readInput(args, 'task', 'task-file');
+      if (!task?.trim()) { emitFail(command, 'Missing task content', 'pass --task <string>, --task-file <path>, or pipe the task on stdin'); return 1; }
+      workingDirectory = arg(args, 'dir')?.trim();
+      if (!workingDirectory) { emitFail(command, 'Missing required option --dir <relative-path>', 'pass --dir with a path relative to the chat\'s Project directory; absolute paths and shared-workspace fallbacks are rejected by the service'); return 1; }
+      operationId = arg(args, 'operation-id')?.trim();
+      if (!operationId) { emitFail(command, 'Missing required option --operation-id <id>', 'pass a stable key (e.g. "subtask:<origin message id>") so a retried call does not start a second run'); return 1; }
+    } else if (command === 'agent_task_result' || command === 'agent_task_stop') {
+      taskId = arg(args, 'id')?.trim();
+      if (!taskId) { emitFail(command, 'Missing required option --id <task-id>', 'pass the id returned by agent_task_start'); return 1; }
+      if (command === 'agent_task_result' && arg(args, 'wait') !== undefined) {
+        const rawWait = arg(args, 'wait') as string;
+        wait = Number(rawWait);
+        if (!rawWait.trim() || !Number.isFinite(wait) || wait < 0) { throw new Error('--wait must be a non-negative number of seconds'); }
       }
     } else {
       question = readInput(args, 'question', 'question-file');
@@ -353,6 +379,9 @@ async function execute(command: string, args: Args, chatId: string, baseUrl: str
       : command === 'send_card' ? { ...common, card }
       : command === 'push_to_agent' ? { chatId, message, ...(runtime ? { runtime } : {}) }
       : command === 'request_private_input' ? { chatId, actorId: arg(args, 'actor'), sourceMessageId: arg(args, 'source'), workflow }
+      : command === 'agent_task_start' ? { chatId, task, workingDirectory, operationId }
+      : command === 'agent_task_result' ? { chatId, id: taskId, ...(wait === undefined ? {} : { wait }) }
+      : command === 'agent_task_stop' ? { chatId, id: taskId }
       : command === 'task_question_ask' ? { chatId, actorId: arg(args, 'actor'), projectRoot, sourceMessageId: arg(args, 'source'),
         question, goalId, threadRootId, replyRootId: parentMessageId }
       : { ...common, question, options: parsedOptions, actionPrompts: parsedActionPrompts, title: arg(args, 'title'),
@@ -383,6 +412,12 @@ async function execute(command: string, args: Args, chatId: string, baseUrl: str
         sourceMessageId: arg(args, 'source') as string, question: question as string, goalId, threadRootId, replyRootId: parentMessageId }));
     } else if (command === 'push_to_agent') {
       result = await withLogsRedirected(() => mod.push_to_agent({ chatId, message: message as string, ...(runtime ? { runtime } : {}) }));
+    } else if (command === 'agent_task_start') {
+      result = await withLogsRedirected(() => mod.agent_task_start({ chatId, task: task as string, workingDirectory: workingDirectory as string, operationId: operationId as string }));
+    } else if (command === 'agent_task_result') {
+      result = await withLogsRedirected(() => mod.agent_task_result({ chatId, id: taskId as string, ...(wait === undefined ? {} : { wait }) }));
+    } else if (command === 'agent_task_stop') {
+      result = await withLogsRedirected(() => mod.agent_task_stop({ chatId, id: taskId as string }));
     } else {
       result = await withLogsRedirected(() => mod.send_interactive({ question: question as string, options: parsedOptions as InteractiveOption[], title: arg(args, 'title'), context: arg(args, 'context'), actionPrompts: parsedActionPrompts, chatId, parentMessageId, threadRootId, idempotencyKey }));
     }
@@ -391,7 +426,7 @@ async function execute(command: string, args: Args, chatId: string, baseUrl: str
     emitFail(command, errorText, await failureHint(baseUrl, errorText));
     return 1;
   }
-  if (result.success) { emitOk({ command, chatId, result: result.message || 'sent', durationMs: 0, ...(result.actionId ? { actionId: result.actionId } : {}), ...(result.questionId ? { questionId: result.questionId } : {}), ...(decodedPreview ? { decodedPreview } : {}), ...(result.deliveryStatus ? { deliveryStatus: result.deliveryStatus } : {}) }); return 0; }
+  if (result.success) { emitOk({ command, chatId, result: result.message || 'sent', durationMs: 0, ...(result.actionId ? { actionId: result.actionId } : {}), ...(result.questionId ? { questionId: result.questionId } : {}), ...(result.task ? { task: result.task } : {}), ...(decodedPreview ? { decodedPreview } : {}), ...(result.deliveryStatus ? { deliveryStatus: result.deliveryStatus } : {}) }); return 0; }
   const resultError = result.error || result.message || `${command} returned without success`;
   // Issue #5782: an unknown delivery outcome outranks the generic REST hints —
   // the operator must confirm the actual delivery before any retry.

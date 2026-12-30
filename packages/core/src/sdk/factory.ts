@@ -21,6 +21,10 @@ import {
   MiniSweAgentProvider,
   type MiniSweAgentProviderOptions,
 } from './providers/miniswe/index.js';
+import {
+  AgyAgentProvider,
+  type AgyAgentProviderOptions,
+} from './providers/agy/index.js';
 import { Config, type AgentConfig } from '../config/index.js';
 import type { BaseAgentConfig } from '../agents/types.js';
 
@@ -72,7 +76,58 @@ function minisweOptions(
   };
 }
 
+/**
+ * Antigravity CLI options (Issue #5807) from the selected agent preset.
+ * Antigravity authenticates through its own isolated HOME (`disclaude harness
+ * login agy`), independent of API keys and bound LLM credentials.
+ */
+function agyOptions(
+  settings?: AgentConfig & Partial<BaseAgentConfig>
+): AgyAgentProviderOptions {
+  const block = settings?.agy;
+  return {
+    ...(block?.binary ? { binary: block.binary } : {}),
+    ...(block?.home ? { home: block.home } : {}),
+    ...(block?.transport ? { transport: block.transport } : {}),
+    ...(block?.mode ? { mode: block.mode } : {}),
+    ...(block?.timeoutMs !== undefined ? { timeoutMs: block.timeoutMs } : {}),
+    ...(block?.idleTimeoutMs !== undefined ? { idleTimeoutMs: block.idleTimeoutMs } : {}),
+    ...(block?.turnStallMs !== undefined ? { turnStallMs: block.turnStallMs } : {}),
+    ...(block?.approvalPolicy ? { approvalPolicy: block.approvalPolicy } : {}),
+    ...(block?.spareCount !== undefined ? { spareCount: block.spareCount } : {}),
+    ...(block?.spareTtlMs !== undefined ? { spareTtlMs: block.spareTtlMs } : {}),
+    ...(block?.maxParked !== undefined ? { maxParked: block.maxParked } : {}),
+    ...(block?.keepConversationMs !== undefined
+      ? { keepConversationMs: block.keepConversationMs }
+      : {}),
+    ...(block?.maxConversations !== undefined
+      ? { maxConversations: block.maxConversations }
+      : {}),
+    ...(block?.mcpTools !== undefined ? { mcpTools: block.mcpTools } : {}),
+  };
+}
+
 function providerCacheKey(type: ProviderType, settings?: AgentConfig): string {
+  if (type === 'agy') {
+    // Credentials never enter the key: Antigravity login lives in its
+    // isolated HOME and is not a provider option.
+    const options = agyOptions(settings);
+    return JSON.stringify({
+      binary: options.binary ?? '',
+      home: options.home ?? '',
+      transport: options.transport ?? 'auto',
+      mode: options.mode ?? 'auto',
+      timeoutMs: options.timeoutMs ?? 900_000,
+      idleTimeoutMs: options.idleTimeoutMs ?? 240_000,
+      turnStallMs: options.turnStallMs ?? 10_000,
+      approvalPolicy: options.approvalPolicy ?? 'ask',
+      spareCount: options.spareCount ?? 1,
+      spareTtlMs: options.spareTtlMs ?? 600_000,
+      maxConversations: options.maxConversations ?? 32,
+      keepConversationMs: options.keepConversationMs ?? 86_400_000,
+      mcpTools: options.mcpTools ?? true,
+    });
+  }
   if (type === 'miniswe') {
     // Provider variants differ by execution settings only; credentials are
     // never part of the key.
@@ -128,6 +183,9 @@ const providerRegistry = new Map<ProviderType, ProviderFactory>([
   // LiteLLM/OpenAI-compatible model backends). Fail-fast binary detection and
   // unavailable reporting live in the provider.
   ['miniswe', (settings) => new MiniSweAgentProvider(minisweOptions(settings))],
+  // Issue #5807: Antigravity CLI backend (real agy TUI over pty, headless
+  // stream-json fallback). Auth is Antigravity's own isolated-HOME login.
+  ['agy', (settings) => new AgyAgentProvider(agyOptions(settings))],
 ]);
 
 /**

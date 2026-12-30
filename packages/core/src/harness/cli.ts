@@ -10,6 +10,7 @@
  * never reads or writes API keys, tokens or login sessions.
  */
 
+import { accessSync, constants } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
 import {
   HARNESS_IDS,
@@ -34,29 +35,50 @@ import {
   type InstallPlan,
 } from './install.js';
 import { doctorHarness, type HarnessDoctorReport } from './doctor.js';
+import {
+  agyChildEnv,
+  agyIsolatedHome,
+  agyManagedBinary,
+  agyManagedDir,
+  ensureAgyHome,
+  findAgyBinary,
+  probeAgyModels,
+  readAgyVersionFile,
+  runAgyLogin,
+  type AgyLoginOptions,
+} from './agy.js';
 import { createDefaultRunner, type HarnessId, type ProcessRunner } from './types.js';
 
 const HELP = `disclaude harness - install and check agent harness runtimes
 
 Usage:
   disclaude harness list
-  disclaude harness install <claude|pi|codex|dsh> [--version V] [--registry URL] [--dry-run] [--yes]
-  disclaude harness doctor [claude|pi|codex|dsh]
+  disclaude harness install <claude|pi|codex|dsh|agy> [--version V] [--registry URL] [--dry-run] [--yes]
+  disclaude harness doctor [claude|pi|codex|dsh|agy]
+  disclaude harness login agy
 
 Commands:
   list     Supported harnesses: install target, expected version and where it is
            pinned, current install state, and auth next steps.
   install  Idempotent install. claude/codex/dsh CLI binaries go into the npm
            global prefix (PATH); the pi runtime installs as optional Node
-           modules under production Node module resolution. An already-correct
-           install is skipped with its version; a differing version upgrades;
-           a package whose binary fell off PATH is repaired.
+           modules under production Node module resolution; agy is downloaded
+           from Google's official Antigravity release manifest, sha512-verified
+           and kept as a managed copy (never npm). An already-correct install
+           is skipped with its version; a differing version upgrades; a package
+           or binary that went missing is repaired.
   doctor   Verify discoverability the way the service resolves each harness:
            PATH binaries for codex/dsh, module resolution and Node >= 22.19.0
-           for pi, and the pinned agent SDK for the claude service runtime.
+           for pi, the pinned agent SDK for the claude service runtime, and for
+           agy its binary, version, isolated-home login, models and usage.
+  login    Sign an independent harness in (agy only): drives \`agy acp --login\`,
+           shows Google's link, reads the one-time code from stdin, and confirms
+           with \`agy models\`. The token stays in agy's isolated HOME; this CLI
+           never reads, copies or logs its contents.
 
 Options:
   --version V       Pin a specific harness version (overrides the repo pin).
+                    For agy the official manifest must serve that version.
   --registry URL    npm/pnpm registry mirror, e.g. for offline installs.
   --dry-run         Print the plan (targets, versions, package manager,
                     command, writes/permissions) without installing.
@@ -64,10 +86,11 @@ Options:
   --help, -h        Show this help.
 
 Version defaults and overrides: --version, or environment
-DISCLAUDE_HARNESS_<CLAUDE|PI|CODEX|DSH>_VERSION. Defaults: claude
+DISCLAUDE_HARNESS_<CLAUDE|PI|CODEX|DSH|AGY>_VERSION. Defaults: claude
 follows the Claude Code version bundled in this disclaude's pinned agent SDK;
 pi follows docs/pi-backend.md; codex/dsh follow the Dockerfile.service build
-pins.
+pins; agy follows the official Antigravity release manifest (minimum 1.5.19,
+repo pin 1.5.22).
 
 Compatibility: 'disclaude backend ...' no longer runs — the command family is
 'disclaude harness ...' only, and old 'backend' invocations fail with the
@@ -75,9 +98,10 @@ equivalent harness command. Pre-existing configuration keeps its spelling: the
 agent.agentBackend config key and docs file names such as docs/pi-backend.md
 are unchanged by this command family.
 
-This CLI never reads or writes API keys, tokens or login sessions; harnesses
-that need independent authentication (codex login, standalone claude) get an
-explicit next step instead.`;
+This CLI never reads or writes API keys or tokens; harnesses that need
+independent authentication (codex login, standalone claude, agy) get an
+explicit next step instead, and \`login agy\` only proves the sign-in exists via
+\`agy models\`.`;
 
 class UsageError extends Error {}
 
@@ -137,7 +161,7 @@ function parseInstallArgs(args: string[]): ParsedInstallArgs {
     throw new UsageError(`Unexpected install argument: ${arg}`);
   }
   if (!parsed.harness) {
-    throw new UsageError('Expected a harness: claude | pi | codex | dsh');
+    throw new UsageError(`Expected a harness: ${HARNESS_IDS.join(' | ')}`);
   }
   return parsed;
 }
@@ -166,6 +190,11 @@ export interface HarnessCliOptions {
   confirm?: (plan: InstallPlan) => Promise<boolean>;
   /** Output sink for the single JSON line; defaults to console.log. */
   write?: (line: string) => void;
+  /** Injectable agy login driver bits (tests): link sink, code supplier, spawn. */
+  agyLogin?: Partial<Pick<AgyLoginOptions, 'askCode' | 'onUrl' | 'spawnImpl' | 'startTimeoutMs' | 'finishTimeoutMs' | 'waitMs'>>;
+  /** Injectable Antigravity manifest/fetch for install tests. */
+  agyManifest?: import('./agy.js').AgyManifest;
+  fetchImpl?: import('./agy.js').FetchLike;
 }
 
 export interface HarnessListEntry {
@@ -203,7 +232,29 @@ async function listHarnesses(
       claudeBundledVersion: claudeBundled.claudeCodeVersion,
     });
     let current: HarnessListEntry['current'];
-    if (entry.installTarget === 'node-modules') {
+    if (entry.installTarget === 'script') {
+      const managedDir = agyManagedDir(options.env);
+      const managedBinary = agyManagedBinary(managedDir);
+      const managedExists = (() => {
+        try {
+          accessSync(managedBinary, constants.X_OK);
+          return true;
+        } catch {
+          return false;
+        }
+      })();
+      const external = findAgyBinary(options.env);
+      const version = managedExists ? readAgyVersionFile(managedBinary) : external ? readAgyVersionFile(external) : '';
+      current = {
+        state: managedExists ? 'installed' : external ? 'partial' : 'not-installed',
+        versions: version ? { agy: version } : {},
+        detail: managedExists
+          ? `managed agy${version ? ` ${version}` : ''} at ${managedBinary} (PATH lookup: ${findOnPath('agy', options.env) ?? 'not on PATH'})`
+          : external
+            ? `\`agy\` found at ${external} (outside the managed directory ${managedDir}); \`disclaude harness install agy\` installs disclaude's own verified copy`
+            : `no managed agy copy at ${managedBinary} and \`agy\` is not on PATH`,
+      };
+    } else if (entry.installTarget === 'node-modules') {
       const resolved = resolveNodeModules(options.coreDir, entry.packages);
       const installedCount = entry.packages.filter((name) => resolved[name]?.resolved).length;
       current = {
@@ -283,6 +334,20 @@ function createDefaultConfirm(): (plan: InstallPlan) => Promise<boolean> {
   };
 }
 
+async function defaultAgyAskCode(_url: string): Promise<string | undefined> {
+  process.stderr.write('Paste the code the sign-in page shows: ');
+  const { createInterface } = await import('node:readline');
+  const rl = createInterface({ input: process.stdin, terminal: false });
+  try {
+    for await (const line of rl) {
+      return line.trim();
+    }
+    return undefined;
+  } finally {
+    rl.close();
+  }
+}
+
 /** Run the `disclaude harness` CLI; returns the process exit code. */
 export async function runHarnessCli(args: string[], options: HarnessCliOptions): Promise<number> {
   const write = options.write ?? ((line: string) => console.log(line));
@@ -321,12 +386,15 @@ export async function runHarnessCli(args: string[], options: HarnessCliOptions):
           coreDir,
           flagVersion: parsed.flagVersion,
           registry: parsed.registry,
+          agyManifest: options.agyManifest,
+          fetchImpl: options.fetchImpl,
         });
         const execution: InstallExecution = await runHarnessInstall(plan, {
           runner,
           dryRun: parsed.dryRun,
           assumeYes: parsed.yes,
           confirm: options.confirm ?? createDefaultConfirm(),
+          fetchImpl: options.fetchImpl,
         });
         if (execution.status === 'failed') {
           write(
@@ -384,15 +452,90 @@ export async function runHarnessCli(args: string[], options: HarnessCliOptions):
         write(JSON.stringify({ ok: allOk, command, data: { harnesses: reports } }));
         return allOk ? 0 : 1;
       }
+      case 'login': {
+        if (args.length !== 2) {
+          throw new UsageError('Usage: disclaude harness login agy');
+        }
+        if (args[1].startsWith('--')) {
+          throw new UsageError(`Unknown login option: ${args[1]}`);
+        }
+        const id = resolveHarnessId(args[1]);
+        if (!id) {
+          throw new UsageError(`Unknown harness: ${args[1]}. Supported: ${HARNESS_IDS.join(', ')}.`);
+        }
+        if (id !== 'agy') {
+          throw new UsageError(
+            `login is only implemented for agy; follow the auth next step for ${id}: ${harnessCatalog(id).auth.nextStep}`
+          );
+        }
+        const binary = findAgyBinary(env);
+        if (!binary) {
+          throw new Error(
+            'no agy binary found: run `disclaude harness install agy --yes` first (or put agy on PATH, or set agy.binary in config).'
+          );
+        }
+        const home = agyIsolatedHome(env);
+        ensureAgyHome(home);
+        const onUrl =
+          options.agyLogin?.onUrl ??
+          ((url: string) => {
+            process.stderr.write(
+              `\nOpen this Google sign-in link in a browser:\n  ${url}\n`
+            );
+          });
+        const askCode = options.agyLogin?.askCode ?? defaultAgyAskCode;
+        const result = await runAgyLogin(binary, home, {
+          ...options.agyLogin,
+          env,
+          onUrl,
+          askCode,
+        });
+        if (!result.ok) {
+          write(JSON.stringify({ ok: false, command, error: { message: result.error } }));
+          return 1;
+        }
+        const models = await probeAgyModels(runner, binary, agyChildEnv(env, home));
+        if (!models.ok) {
+          write(
+            JSON.stringify({
+              ok: false,
+              command,
+              error: {
+                message: `agy accepted the sign-in but \`agy models\` failed: ${models.error}`,
+              },
+              data: { harness: 'agy', home },
+            })
+          );
+          return 1;
+        }
+        write(
+          JSON.stringify({
+            ok: true,
+            command,
+            data: {
+              harness: 'agy',
+              home,
+              binary,
+              verifiedBy: 'agy models',
+              models: models.models,
+            },
+          })
+        );
+        return 0;
+      }
       default:
-        throw new UsageError(`Unknown harness command: ${command}. Use list, install or doctor.`);
+        throw new UsageError(
+          `Unknown harness command: ${command}. Use list, install, doctor or login.`
+        );
     }
   } catch (error) {
     write(
       JSON.stringify({
         ok: false,
         command:
-          command === 'list' || command === 'install' || command === 'doctor' ? command : undefined,
+          command === 'list' || command === 'install' || command === 'doctor' || command === 'login'
+            ? command
+            : undefined,
         error: { message: error instanceof Error ? error.message : String(error) },
       })
     );

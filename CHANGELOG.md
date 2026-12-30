@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- Stop posting the welcome/help message when a human member joins a group the
+  bot is already in (#676 behavior); `/help` remains the explicit way to get
+  the introduction. The first-contact welcome when the bot is added to a group
+  is unchanged (#5761).
+
 - Remove the `/issue` command entirely; `/feedback` is the only reporting
   entry and `/issue` input now follows the standard unknown-command path
   (#5428).

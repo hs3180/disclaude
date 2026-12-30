@@ -103,7 +103,7 @@ describe('help and usage', () => {
       expect(lines.join('\n')).toContain('Usage:');
       expect(lines.join('\n')).toContain('disclaude harness install');
       const help = lines.join('\n');
-      expect(help).toContain('DISCLAUDE_HARNESS_<CLAUDE|PI|CODEX|DSH>_VERSION');
+      expect(help).toContain('DISCLAUDE_HARNESS_<CLAUDE|PI|CODEX|DSH|AGY>_VERSION');
       expect(help).toContain("'disclaude backend ...' no longer runs");
       expect(help).toContain('agent.agentBackend');
     }
@@ -148,6 +148,7 @@ describe('list', () => {
       'pi',
       'codex',
       'dsh',
+      'agy',
     ]);
     const codex = parsed.data.harnesses.find((entry: { id: string }) => entry.id === 'codex');
     expect(codex.current).toMatchObject({ state: 'installed' });
@@ -190,7 +191,7 @@ describe('install', () => {
     expect(code).toBe(1);
     const parsed = JSON.parse(lines[0]);
     expect(parsed.ok).toBe(false);
-    expect(parsed.error.message).toContain('claude, pi, codex, dsh');
+    expect(parsed.error.message).toContain('claude, pi, codex, dsh, agy');
   });
 
   it('requires a harness name and validates flag values', async () => {
@@ -341,7 +342,7 @@ describe('doctor', () => {
     expect(code).toBe(1);
     const parsed = JSON.parse(lines[0]);
     const ids = parsed.data.harnesses.map((report: { harness: string }) => report.harness);
-    expect(ids).toEqual(['claude', 'pi', 'codex', 'dsh']);
+    expect(ids).toEqual(['claude', 'pi', 'codex', 'dsh', 'agy']);
     // claude passes via the fixture SDK; pi/codex/dsh fail (not installed).
     const byId = Object.fromEntries(
       parsed.data.harnesses.map((report: { harness: string; ok: boolean }) => [
@@ -349,7 +350,7 @@ describe('doctor', () => {
         report.ok,
       ])
     );
-    expect(byId).toEqual({ claude: true, pi: false, codex: false, dsh: false });
+    expect(byId).toEqual({ claude: true, pi: false, codex: false, dsh: false, agy: false });
   });
 
   it('rejects unknown doctor harnesses', async () => {

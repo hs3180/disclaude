@@ -104,9 +104,28 @@ const CATALOG: Record<HarnessId, HarnessCatalogEntry> = {
         'Bind an llm with api.protocol/api.baseUrl/apiKey: $VAR (docs/dsh-backend.md); DSH_HOME optionally isolates its native home. No credential files are touched by this CLI.',
     },
   },
+  agy: {
+    id: 'agy',
+    label: 'Antigravity CLI (agy, Google Antigravity)',
+    installTarget: 'script',
+    packages: ['agy'],
+    binaries: ['agy'],
+    // Literal pins mirror `AGY_PINNED_VERSION` / `AGY_MIN_VERSION` in agy.ts;
+    // this catalog stays import-free of agy.ts to avoid the agy → detect →
+    // registry module cycle.
+    pinnedVersion: '1.5.22',
+    versionSource:
+      'Antigravity official release manifest (minimum agy 1.5.19; manifest version wins over the repo pin; override with DISCLAUDE_HARNESS_AGY_VERSION)',
+    docs: 'docs/agy-backend.md',
+    auth: {
+      independent: true,
+      nextStep:
+        'Run `disclaude harness login agy` once (Google sign-in through `agy acp --login`; the token is stored file-backed inside the isolated agy home under ~/.local/state/disclaude/agy/home). disclaude never reads, copies or logs that token.',
+    },
+  },
 };
 
-export const HARNESS_IDS: HarnessId[] = ['claude', 'pi', 'codex', 'dsh'];
+export const HARNESS_IDS: HarnessId[] = ['claude', 'pi', 'codex', 'dsh', 'agy'];
 
 export function harnessCatalog(id: HarnessId): HarnessCatalogEntry {
   return CATALOG[id];
@@ -143,6 +162,8 @@ export function resolveHarnessVersion(
     env?: Record<string, string | undefined>;
     /** claudeCodeVersion probed from the bundled SDK manifest. */
     claudeBundledVersion?: string;
+    /** Version named by the Antigravity release manifest, when already probed. */
+    agyManifestVersion?: string;
   } = {}
 ): ResolvedVersion {
   const entry = CATALOG[id];
@@ -153,6 +174,13 @@ export function resolveHarnessVersion(
   const envValue = options.env?.[envKey]?.trim();
   if (envValue) {
     return { value: envValue, source: `environment ${envKey}`, overridden: 'env' };
+  }
+  if (id === 'agy' && options.agyManifestVersion) {
+    return {
+      value: options.agyManifestVersion,
+      source: 'Antigravity official release manifest',
+      overridden: false,
+    };
   }
   if (id === 'claude') {
     return options.claudeBundledVersion

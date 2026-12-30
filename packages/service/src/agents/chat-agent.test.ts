@@ -157,6 +157,7 @@ vi.mock('../services/debug-group-service.js', () => ({
 import { ChatAgent, HEARTBEAT_TIMER_SILENCE_MS, PROGRESS_HEARTBEAT_TICK_MS } from './chat-agent.js';
 import { createChannelCallbacksFactory, createDefaultMessageHandler } from '../utils/channel-handlers.js';
 import { registerFeishuInputSource, readVerifiedInputSource } from './input-provenance.js';
+import { readActiveVerifiedTurn } from './verified-turn.js';
 import type { WiredContext } from '../channel-lifecycle-manager.js';
 import { MessageRouter, TurnSupersededError, LiveInputRejectedError,
   type IChannel, type OutgoingMessage, type IncomingMessage, type StreamingUserMessage } from '@disclaude/core';
@@ -445,6 +446,76 @@ describe('ChatAgent (service)', () => {
           inputMessageId: 'om-media-file', sourceMessageId: 'om-media', threadRootId: 'om-topic' });
         expect(input.message.content).not.toContain('verifiedFeishuInput');
       } finally { finish?.(); agent.reset(); ChatAgent.prototype.dispose.call(agent); }
+    });
+
+    it('serves a verified human turn only while its native turn runs, never a queued input (Issue #5549)', async () => {
+      let firstTurnEvent!: () => void;
+      let endFirstTurn!: () => void;
+      const agent = chatAgent;
+      (agent as any).createQueryStream = () => ({ handle: { close: vi.fn(), cancel: vi.fn() },
+        iterator: (async function* () {
+          await new Promise<void>(resolve => { firstTurnEvent = resolve; });
+          yield { parsed: { type: 'text', content: 'working' }, raw: {} };
+          await new Promise<void>(resolve => { endFirstTurn = resolve; });
+          yield { parsed: { type: 'result', content: '✅ Complete' }, raw: {} };
+        })() });
+      const agentPool = { getOrCreateChatAgent: () => agent };
+      const router = new MessageRouter({ handler: new AgentPoolMessageHandler({ agentPool,
+        callbacksFactory: () => callbacks, logger: (agent as any).logger }) });
+      const channel = { sendMessage: vi.fn() } as unknown as IChannel;
+      const context = { inputMessageRouter: router, agentPool, callbacks: () => callbacks,
+        logger: (agent as any).logger } as unknown as WiredContext;
+      const handle = createDefaultMessageHandler(channel, context, { channelName: 'Feishu' });
+      const incoming = (messageId: string, userId: string, content: string): IncomingMessage =>
+        ({ messageId, chatId: 'oc_test_chat', userId, content, messageType: 'text' });
+      const first = incoming('om-turn-first', 'ou-first-actor', 'Run the check');
+      const second = incoming('om-turn-second', 'ou-second-actor', 'Then run the other one');
+      registerFeishuInputSource(first, 'om-turn-first-source', 'user');
+      registerFeishuInputSource(second, 'om-turn-second-source', 'user');
+      try {
+        await handle(first);
+        await vi.waitFor(() => expect((agent as any).channel.push).toHaveBeenCalledOnce());
+        // Queued for the iterator but not yet taken up: no turn is being served.
+        expect(readActiveVerifiedTurn('oc_test_chat')).toBeUndefined();
+        firstTurnEvent();
+        await vi.waitFor(() => expect(readActiveVerifiedTurn('oc_test_chat')).toMatchObject(
+          { chatId: 'oc_test_chat', actorId: 'ou-first-actor', sourceMessageId: 'om-turn-first-source' }));
+        await handle(second);
+        await vi.waitFor(() => expect((agent as any).channel.push).toHaveBeenCalledTimes(2));
+        // The second input waits behind the running turn and must not replace its identity.
+        expect(readActiveVerifiedTurn('oc_test_chat')).toMatchObject({ actorId: 'ou-first-actor' });
+        endFirstTurn();
+        // The settled turn is no longer served: a later CLI call cannot ride on it.
+        await vi.waitFor(() => expect(readActiveVerifiedTurn('oc_test_chat')).toBeUndefined());
+      } finally {
+        firstTurnEvent?.(); endFirstTurn?.();
+        (agent as any).activeTurnMessageId = undefined;
+        agent.reset(); ChatAgent.prototype.dispose.call(agent);
+      }
+    });
+
+    it('never registers a turn whose input carries no verified source (Issue #5549)', async () => {
+      const cb = { ...createMockCallbacks(), requestAgentInput: vi.fn().mockResolvedValue(undefined) };
+      const agent = new ChatAgent({ chatId: 'unverified-chat', callbacks: cb, apiKey: 'test', model: 'test' });
+      let firstTurnEvent!: () => void;
+      let endTurn!: () => void;
+      (agent as any).createQueryStream = () => ({ handle: { close: vi.fn(), cancel: vi.fn() },
+        iterator: (async function* () {
+          await new Promise<void>(resolve => { firstTurnEvent = resolve; });
+          yield { parsed: { type: 'text', content: 'working' }, raw: {} };
+          await new Promise<void>(resolve => { endTurn = resolve; });
+          yield { parsed: { type: 'result', content: '✅ Complete' }, raw: {} };
+        })() });
+      try {
+        // A sender ID without an in-process verified source is only a label.
+        await agent.processMessage({ chatId: 'unverified-chat', payload: 'Run the check', messageId: 'om-unverified',
+          senderOpenId: 'ou-claimed-actor' });
+        firstTurnEvent();
+        await vi.waitFor(() => expect((agent as any).activeTurnMessageId).toBe('om-unverified'));
+        expect(readActiveVerifiedTurn('unverified-chat')).toBeUndefined();
+        endTurn();
+        await vi.waitFor(() => expect((agent as any).activeTurnMessageId).toBeUndefined());
+      } finally { firstTurnEvent?.(); endTurn?.(); agent.reset(); ChatAgent.prototype.dispose.call(agent); }
     });
 
     it('rejects asynchronous questions for a one-shot task before claiming card delivery', async () => {
@@ -1679,6 +1750,193 @@ describe('ChatAgent (service)', () => {
         await agent.processMessage(input('task-B'));
         expect(steer).not.toHaveBeenCalled();
         expect(push).toHaveBeenCalledTimes(1);
+      } finally { dispose(agent); }
+    });
+  });
+
+  describe('turn-start-window supplements (#5758)', () => {
+    /** Next turn admitted (image turn queued at the FIFO head) but its first
+     * SDK event has not arrived: activeTurnMessageId is unassigned, so a text
+     * supplement in that window cannot steer yet and would queue as its own
+     * turn — the model then re-asks the question it already answered.
+     * `headThreadKey=null` leaves the head turn's thread identity unrecorded
+     * (legacy/unknown owner). */
+    function turnStartWindow(headThreadKey: string | null = 'root-B') {
+      const callbacks = createMockCallbacks();
+      const agent = new ChatAgent({ chatId: 'window-chat', callbacks, agentBackend: 'codex' as any, apiKey: 'test', model: 'test' });
+      const push = vi.fn().mockReturnValue(true);
+      const steer = vi.fn().mockResolvedValue({ turnId: 'native-A' });
+      Object.assign(agent as any, { channel: { push, close: vi.fn() }, queryHandle: { close: vi.fn(), cancel: vi.fn(), steer },
+        isSessionActive: true, isProcessingMessage: true, activeTurnMessageId: undefined,
+        isAgentTeamsEnabled: () => false,
+        lastTurnMessage: { chatId: 'window-chat', payload: 'image turn', messageId: 'img-turn' } });
+      (agent as any).historyManager.firstMessageHistoryLoaded = true;
+      (agent as any).createTurnCompletion('img-turn');
+      (agent as any).pendingTurnMessageIds = ['img-turn'];
+      (agent as any).pendingTurnAnchors = ['root-B'];
+      if (headThreadKey !== null) { (agent as any).turnStartThreadKeys.set('img-turn', headThreadKey); }
+      return { agent, callbacks, push, steer };
+    }
+    const input = (messageId = 'supp-1', threadRootId = 'root-B') =>
+      ({ chatId: 'window-chat', payload: messageId, messageId, threadRootId });
+    const dispose = (agent: ChatAgent) => ChatAgent.prototype.dispose.call(agent);
+    /** The head turn's first SDK event: consume its anchor, adopt its id. */
+    const firstEvent = (agent: ChatAgent): void => {
+      (agent as any).pendingTurnMessageIds.shift();
+      (agent as any).pendingTurnAnchors.shift();
+      (agent as any).activeTurnMessageId = 'img-turn';
+    };
+
+    it('steers a window supplement exactly once at first-event capability and settles its queued row', async () => {
+      const { agent, callbacks, push, steer } = turnStartWindow();
+      try {
+        await agent.processMessage(input());
+        // Registration: the supplement keeps its queued FIFO row (status quo
+        // on any failure) plus one deferred candidate; the user still gets the
+        // ordinary queue receipt.
+        expect((agent as any).deferredLiveInputs.has('supp-1')).toBe(true);
+        expect((agent as any).pendingTurnMessageIds).toEqual(['img-turn', 'supp-1']);
+        expect(push).toHaveBeenCalledTimes(1);
+        expect(steer).not.toHaveBeenCalled();
+        expect(callbacks.sendMessage.mock.calls[0]?.[1]).toContain('已排队');
+        firstEvent(agent);
+        await (agent as any).flushDeferredLiveInputs();
+        expect(steer).toHaveBeenCalledExactlyOnceWith('supp-1');
+        expect((agent as any).deferredLiveInputs.size).toBe(0);
+        // The steered row never dequeues twice: removed from the FIFO and
+        // settled here, finishing with its own recorded anchor.
+        expect((agent as any).pendingTurnMessageIds).toEqual([]);
+        await agent.turnCompleteFor('supp-1');
+        expect(callbacks.onDone).toHaveBeenCalledExactlyOnceWith('window-chat', 'root-B');
+        // One shot per candidate: a later anchor must not steer it again.
+        await (agent as any).flushDeferredLiveInputs();
+        expect(steer).toHaveBeenCalledTimes(1);
+        // Receipts stay unified #5713: exactly one queue receipt at enqueue
+        // and one supplement receipt from the steered delivery.
+        const receipts = callbacks.sendMessage.mock.calls.map(call => call[1] as string);
+        expect(receipts.filter(text => text.includes('已排队'))).toHaveLength(1);
+        expect(receipts.filter(text => text.includes('已交给当前运行的回合'))).toHaveLength(1);
+      } finally { dispose(agent); }
+    });
+
+    it('keeps the queued-turn status quo when the deferred retry is explicitly rejected', async () => {
+      const { agent, callbacks, steer } = turnStartWindow();
+      steer.mockRejectedValue(new LiveInputRejectedError('backend cannot take live input now'));
+      try {
+        await agent.processMessage(input());
+        firstEvent(agent);
+        await (agent as any).flushDeferredLiveInputs();
+        expect(steer).toHaveBeenCalledTimes(1);
+        // Fail-closed retry: the FIFO row survives to run as its own turn.
+        expect((agent as any).pendingTurnMessageIds).toEqual(['supp-1']);
+        expect((agent as any).deferredLiveInputs.size).toBe(0);
+        let settled = false;
+        const completion = agent.turnCompleteFor('supp-1')!.then(() => { settled = true; });
+        await new Promise(resolve => { setTimeout(resolve, 0); });
+        expect(settled).toBe(false);
+        expect(callbacks.onDone).not.toHaveBeenCalled();
+        (agent as any).resolveTurn('supp-1');
+        await completion;
+      } finally { dispose(agent); }
+    });
+
+    it('does not defer without steer capability and stays a plain queued turn', async () => {
+      const { agent, push } = turnStartWindow();
+      (agent as any).queryHandle = { close: vi.fn(), cancel: vi.fn() };
+      try {
+        await agent.processMessage(input());
+        expect((agent as any).deferredLiveInputs.size).toBe(0);
+        expect(push).toHaveBeenCalledTimes(1);
+        firstEvent(agent);
+        await (agent as any).flushDeferredLiveInputs();
+        expect(push).toHaveBeenCalledTimes(1);
+      } finally { dispose(agent); }
+    });
+
+    it('keeps the direct steer path once the turn is already steerable', async () => {
+      const { agent, push, steer } = turnStartWindow();
+      (agent as any).activeTurnMessageId = 'img-turn';
+      try {
+        await agent.processMessage(input());
+        expect(steer).toHaveBeenCalledExactlyOnceWith('supp-1');
+        expect(push).not.toHaveBeenCalled();
+        expect((agent as any).deferredLiveInputs.size).toBe(0);
+      } finally { dispose(agent); }
+    });
+
+    it('never defers the attachment-only turn itself', async () => {
+      const { agent } = turnStartWindow();
+      try {
+        await agent.processMessage({ chatId: 'window-chat', payload: '用户上传了一个图片：image_k',
+          messageId: 'img-att', attachments: [{ id: 'att-image-k', fileName: 'image_k.png', source: 'user' as const,
+            localPath: '/tmp/image_k.png', createdAt: 1 }], attachmentOnly: true, threadRootId: 'root-B' });
+        expect((agent as any).deferredLiveInputs.size).toBe(0);
+        expect((agent as any).pendingTurnMessageIds).toEqual(['img-turn', 'img-att']);
+      } finally { dispose(agent); }
+    });
+
+    it('drops deferred candidates across reset and dispose', async () => {
+      const { agent, steer } = turnStartWindow();
+      try {
+        await agent.processMessage(input());
+        expect((agent as any).deferredLiveInputs.size).toBe(1);
+        agent.reset();
+        expect((agent as any).deferredLiveInputs.size).toBe(0);
+        firstEvent(agent);
+        await (agent as any).flushDeferredLiveInputs();
+        expect(steer).not.toHaveBeenCalled();
+      } finally { dispose(agent); }
+      const disposed = turnStartWindow();
+      await disposed.agent.processMessage(input());
+      ChatAgent.prototype.dispose.call(disposed.agent);
+      expect((disposed.agent as any).deferredLiveInputs.size).toBe(0);
+      firstEvent(disposed.agent);
+      await (disposed.agent as any).flushDeferredLiveInputs();
+      expect(disposed.steer).not.toHaveBeenCalled();
+    });
+
+    it('never defers a supplement from another topic, but fails open on an unknown head', async () => {
+      const other = turnStartWindow('root-A');
+      try {
+        await other.agent.processMessage(input('task-C', 'root-C'));
+        expect((other.agent as any).deferredLiveInputs.size).toBe(0);
+        expect((other.agent as any).pendingTurnMessageIds).toEqual(['img-turn', 'task-C']);
+      } finally { dispose(other.agent); }
+      const unknown = turnStartWindow(null);
+      try {
+        await unknown.agent.processMessage(input('task-C', 'root-C'));
+        expect((unknown.agent as any).deferredLiveInputs.has('task-C')).toBe(true);
+      } finally { dispose(unknown.agent); }
+    });
+
+    it('registers a redelivered duplicate event only once', async () => {
+      const { agent, steer } = turnStartWindow();
+      try {
+        const first = input();
+        await agent.processMessage(first);
+        await agent.processMessage(input());
+        expect((agent as any).deferredLiveInputs.size).toBe(1);
+        expect((agent as any).deferredLiveInputs.get('supp-1').params).toBe(first);
+        firstEvent(agent);
+        await (agent as any).flushDeferredLiveInputs();
+        expect(steer).toHaveBeenCalledTimes(1);
+      } finally { dispose(agent); }
+    });
+
+    it('settles an unconfirmed deferred retry as a failed turn without queue replay', async () => {
+      const { agent, callbacks, push, steer } = turnStartWindow();
+      steer.mockRejectedValue(new Error('Native ACK timed out'));
+      try {
+        await agent.processMessage(input());
+        firstEvent(agent);
+        await (agent as any).flushDeferredLiveInputs();
+        expect(steer).toHaveBeenCalledTimes(1);
+        await expect(agent.turnCompleteFor('supp-1')).rejects.toThrow('delivery is unconfirmed');
+        // The row never dequeues a second copy, and nothing is resubmitted.
+        expect((agent as any).pendingTurnMessageIds).toEqual([]);
+        expect(push).toHaveBeenCalledTimes(1);
+        expect(callbacks.onDone).not.toHaveBeenCalled();
+        expect(callbacks.sendMessage.mock.calls.some(call => (call[1] as string).includes('未收到后端确认'))).toBe(true);
       } finally { dispose(agent); }
     });
   });
