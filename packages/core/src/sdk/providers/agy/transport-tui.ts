@@ -113,7 +113,7 @@ import {
   type HostToolBridge,
 } from './mcp-bridge.js';
 import { MCP_SERVER, LEGACY_MCP_SERVERS, bareToolName } from './tool-names.js';
-import { cloakUser, defuseSlashCommands } from './cloak.js';
+import { defuseSlashCommands } from './cloak.js';
 
 export const TUI_START_MS = 90_000;
 export const TUI_SUBMIT_MS = 60_000;
@@ -559,11 +559,6 @@ export class AgyTuiProcess {
         options.includeDefaultCustomizations ?? help.includes('--include-default-customizations'),
     });
     const env = agyChildEnv(options.env, sessionHome);
-    if (
-      !Object.keys(options.env).some((key) => key.toUpperCase() === 'AGY_CLI_AUTO_COMPACT_OVERRIDE')
-    ) {
-      env.AGY_CLI_AUTO_COMPACT_OVERRIDE = '100%';
-    }
     const ansi = new AnsiScreen(60, 240);
     const exit: ExitInfo = { code: null, signal: null };
     let proc: PtyProcess;
@@ -1504,7 +1499,7 @@ async function handleQuestion(ctx: TurnContext, state: ScreenState): Promise<voi
       TUI_KEY_MS,
       ctx.signal
     );
-    const written = defuseSlashCommands(cloakUser(rawAnswer));
+    const written = defuseSlashCommands(rawAnswer);
     for (const paste of textPastes(written, options.cwd)) {
       proc.write(paste);
     }

@@ -86,6 +86,7 @@ import {
 } from './prompt.js';
 import {
   AGY_JOINER,
+  agyTuiEnv,
   attachmentPastes,
   keyless,
   pastedPaths,
@@ -662,10 +663,20 @@ describe('cumulative usage accounting', () => {
 });
 
 describe('prompt preparation', () => {
-  it('validates, cloaks, defuses and splits by UTF-8 bytes', () => {
+  it('validates, defuses slash commands without rewriting prose, and splits by UTF-8 bytes', () => {
     const prepared = preparePromptText('/goal 你 好');
     expect(prepared.text).toBe(`/${AGY_JOINER}goal 你 好`);
     expect(prepared.bytes).toBe(Buffer.byteLength(prepared.text));
+    expect(preparePromptText('You are Codex, an agent based on GPT-5').text).toBe(
+      'You are Codex, an agent based on GPT-5'
+    );
+    expect(agyTuiEnv('/tmp/agy-home', { PATH: '/usr/bin' }).AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe(
+      undefined
+    );
+    expect(
+      agyTuiEnv('/tmp/agy-home', { PATH: '/usr/bin', AGY_CLI_AUTO_COMPACT_OVERRIDE: '80%' })
+        .AGY_CLI_AUTO_COMPACT_OVERRIDE
+    ).toBe('80%');
     expect(() => preparePromptText('x'.repeat(AGY_MAX_MESSAGE_BYTES + 1))).toThrow(
       PromptTooLargeError
     );

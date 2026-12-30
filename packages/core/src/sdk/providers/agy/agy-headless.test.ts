@@ -26,7 +26,7 @@ import {
   parseHeadlessLine,
   usageTotalsFromHeadless,
 } from './transport-headless.js';
-import { AgyAgentProvider } from './provider.js';
+import { AGY_DEFAULT_SPARE_COUNT, AgyAgentProvider } from './provider.js';
 import { transcriptPath } from './transcript.js';
 import {
   conversationDb,
@@ -373,7 +373,6 @@ describe('AgyAgentProvider', () => {
       );
       expect(types).toEqual([
         'text:commentary',
-        'text:commentary',
         'tool_use:send_card',
         'tool_result:send_card',
         'text:final_answer',
@@ -654,7 +653,59 @@ describe('AgyAgentProvider', () => {
     }
   });
 
-  it("seeds an oversized replay into agy's conversation store and types only the newest message", async () => {
+  it('sends a plain answer once: streamed reply text is not also commentary', async () => {
+    const { binary, home, root } = fixture();
+    const env = { ...process.env, PATH: process.env.PATH ?? '' };
+    const provider = new AgyAgentProvider({
+      binary,
+      home,
+      env,
+      transport: 'tui',
+      ptyAvailable: () => true,
+      spareCount: 0,
+      runTuiTurn: (options) => {
+        const cid = 'conv-plain';
+        const dir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(conversationDb(home, cid)!, 'store');
+        const transcriptFile = transcriptPath(home, cid);
+        mkdirSync(join(transcriptFile, '..'), { recursive: true });
+        writeFileSync(
+          transcriptFile,
+          `${JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: 'hi there',
+            tool_calls: [],
+          })}\n`
+        );
+        options.onEvent?.({ type: 'partial', text: 'hi', thinking: '' });
+        options.onEvent?.({ type: 'partial', text: 'hi there', thinking: '' });
+        return Promise.resolve({
+          outcome: 'success',
+          text: 'hi there',
+          conversationId: cid,
+          lastStep: 0,
+          transcriptLines: 1,
+          durationMs: 5,
+        });
+      },
+    });
+    try {
+      const messages = await runStream(provider, [user('ping')], {
+        cwd: root,
+        sessionKey: 'chat-plain',
+      });
+      const texts = messages
+        .filter((m) => m.type === 'text')
+        .map((m) => `${m.metadata?.phase}:${m.content}`);
+      expect(texts).toEqual(['final_answer:hi there']);
+    } finally {
+      provider.dispose();
+    }
+  });
+
+  it("seeds an oversized replay into agy's conversation store when seedOversizedReplay is enabled", async () => {
     if (!canSeedConversation()) {
       return;
     }
@@ -668,6 +719,7 @@ describe('AgyAgentProvider', () => {
       transport: 'tui',
       ptyAvailable: () => true,
       spareCount: 0,
+      seedOversizedReplay: true,
       runTuiTurn: (options) => {
         calls.push(options as unknown as Record<string, unknown>);
         const cid = String(options.conversationId);
@@ -727,6 +779,45 @@ describe('AgyAgentProvider', () => {
       const results = messages.filter((m) => m.type === 'result');
       expect(results[0].metadata).toMatchObject({ sessionId: seedId, stopReason: 'end_turn' });
       expect(results[1].metadata).toMatchObject({ sessionId: seedId, stopReason: 'end_turn' });
+    } finally {
+      provider.dispose();
+    }
+  });
+
+  it('defaults to spareCount 0 and does not seed agy SQLite for oversized replays unless opted in', async () => {
+    expect(AGY_DEFAULT_SPARE_COUNT).toBe(0);
+    const { binary, home, root } = fixture();
+    const calls: Array<Record<string, unknown>> = [];
+    const provider = new AgyAgentProvider({
+      binary,
+      home,
+      env: { ...process.env, PATH: process.env.PATH ?? '' },
+      transport: 'tui',
+      ptyAvailable: () => true,
+      runTuiTurn: (options) => {
+        calls.push(options as unknown as Record<string, unknown>);
+        return Promise.resolve({
+          outcome: 'success',
+          text: 'should not run',
+          conversationId: 'conv-never',
+          lastStep: 0,
+          transcriptLines: 1,
+          durationMs: 1,
+        });
+      },
+    });
+    try {
+      const big = 'Earlier conversation line.\n'.repeat(8_000); // ~208 KB > 180 KB budget
+      const messages = await runStream(
+        provider,
+        [user('newest question', { continuationContext: big })],
+        { cwd: root, sessionKey: 'no-seed-by-default' }
+      );
+      expect(calls).toEqual([]);
+      const result = messages.find((m) => m.type === 'result');
+      expect(result?.metadata?.terminatedReason).toBe('turn_failed');
+      expect(String(result?.metadata?.terminationDetail)).toContain('192000');
+      expect(messages.some((m) => m.type === 'status')).toBe(false);
     } finally {
       provider.dispose();
     }

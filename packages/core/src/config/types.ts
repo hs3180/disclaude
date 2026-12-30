@@ -103,7 +103,7 @@ export interface AgyAgentConfig {
   turnStallMs?: number;
   /** What to do when agy shows an approval prompt: ask via Feishu card (default), or allow/deny automatically. */
   approvalPolicy?: 'ask' | 'allow' | 'deny';
-  /** Spare pre-started agy TUI instances (0..3, default 1; 0 disables). */
+  /** Spare pre-started agy TUI instances (0..3, default 0; 0 disables background pre-warming). */
   spareCount?: number;
   /** Spare instance TTL in ms (default 600000). */
   spareTtlMs?: number;
@@ -115,6 +115,11 @@ export interface AgyAgentConfig {
   maxConversations?: number;
   /** Expose disclaude host tools to agy through the MCP bridge (default true). */
   mcpTools?: boolean;
+  /**
+   * Allow writing oversized replay history (>180 KB) directly into agy's
+   * internal SQLite conversation store (default false; returns 413 instead).
+   */
+  seedOversizedReplay?: boolean;
 }
 
 /**

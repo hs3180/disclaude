@@ -115,7 +115,7 @@ const logger = createLogger('AgyAgentProvider');
 export const AGY_DEFAULT_TIMEOUT_MS = 15 * 60_000;
 export const AGY_DEFAULT_IDLE_TIMEOUT_MS = 4 * 60_000;
 export const AGY_DEFAULT_TURN_STALL_MS = 10_000;
-export const AGY_DEFAULT_SPARE_COUNT = 1;
+export const AGY_DEFAULT_SPARE_COUNT = 0;
 export const AGY_DEFAULT_SPARE_TTL_MS = TUI_SPARE_TTL_MS;
 
 const BINARY_MISSING = (pathValue: string): string =>
@@ -686,20 +686,35 @@ export class AgyAgentProvider implements IAgentSDKProvider {
         },
         signal: AbortSignal
       ): Promise<TurnOutcome> => {
-        const coalescer = new CommentaryCoalescer();
+        const thoughtCoalescer = new CommentaryCoalescer();
+        const emitCommentary = (text: string): void => {
+          push({
+            type: 'text',
+            role: 'assistant',
+            content: redactSecretValues(sanitizeDiagnosticText(text)),
+            metadata: { phase: 'commentary' },
+          });
+        };
+        // The reply text streams as cumulative partials. Holding it until a
+        // tool event proves it was narration keeps a plain answer from being
+        // delivered twice (commentary + final_answer with the same text).
+        let pendingText = '';
         const emitTool = (event: AgyTuiEvent): void => {
           if (event.type === 'partial') {
-            const delta = coalescer.pushCumulative(
-              event.text || (event.thinking ? `… ${event.thinking}` : ''),
+            if (event.text) {
+              const thought = thoughtCoalescer.flush(this.now());
+              if (thought) {
+                emitCommentary(thought);
+              }
+              pendingText = event.text;
+              return;
+            }
+            const delta = thoughtCoalescer.pushCumulative(
+              event.thinking ? `… ${event.thinking}` : '',
               this.now()
             );
             if (delta) {
-              push({
-                type: 'text',
-                role: 'assistant',
-                content: redactSecretValues(sanitizeDiagnosticText(delta)),
-                metadata: { phase: 'commentary' },
-              });
+              emitCommentary(delta);
             }
             return;
           }
@@ -711,14 +726,14 @@ export class AgyAgentProvider implements IAgentSDKProvider {
             });
             return;
           }
-          const flush = coalescer.flush(this.now());
+          const flush = thoughtCoalescer.flush(this.now());
           if (flush) {
-            push({
-              type: 'text',
-              role: 'assistant',
-              content: redactSecretValues(sanitizeDiagnosticText(flush)),
-              metadata: { phase: 'commentary' },
-            });
+            emitCommentary(flush);
+          }
+          const narration = pendingText.trim();
+          pendingText = '';
+          if (narration) {
+            emitCommentary(narration);
           }
           if (event.type === 'tool_use') {
             const name = bareToolName(event.name);
@@ -795,14 +810,9 @@ export class AgyAgentProvider implements IAgentSDKProvider {
           sparePool: this.sparePool,
         };
         const result: AgyTuiTurnResult = await this.runTui(turnOptions);
-        const flushed = coalescer.flush(this.now());
+        const flushed = thoughtCoalescer.flush(this.now());
         if (flushed && result.outcome === 'success') {
-          push({
-            type: 'text',
-            role: 'assistant',
-            content: redactSecretValues(sanitizeDiagnosticText(flushed)),
-            metadata: { phase: 'commentary' },
-          });
+          emitCommentary(flushed);
         }
         return {
           kind: result.outcome,
@@ -872,7 +882,9 @@ export class AgyAgentProvider implements IAgentSDKProvider {
             headlessFor = desired;
           }
           const session = headless;
-          const coalescer = new CommentaryCoalescer();
+          // Text deltas are held as narration and flushed only when a tool
+          // step arrives; a plain answer arrives once as final_answer.
+          let narrationBuffer = '';
           let seenTools = 0;
           const onAbort = (): void => {
             session.cancel();
@@ -885,23 +897,16 @@ export class AgyAgentProvider implements IAgentSDKProvider {
           try {
             const result = await session.sendTurn(promptText, {
               onTextDelta: (delta: string) => {
-                const out = coalescer.pushDelta(delta, this.now());
-                if (out) {
-                  push({
-                    type: 'text',
-                    role: 'assistant',
-                    content: redactSecretValues(sanitizeDiagnosticText(out)),
-                    metadata: { phase: 'commentary' },
-                  });
-                }
+                narrationBuffer += delta;
               },
               onStep: (step: AgyHeadlessStepUpdate) => {
-                const flush = coalescer.flush(this.now());
-                if (flush) {
+                const narration = narrationBuffer.trim();
+                narrationBuffer = '';
+                if (narration) {
                   push({
                     type: 'text',
                     role: 'assistant',
-                    content: redactSecretValues(sanitizeDiagnosticText(flush)),
+                    content: redactSecretValues(sanitizeDiagnosticText(narration)),
                     metadata: { phase: 'commentary' },
                   });
                 }
@@ -1069,13 +1074,14 @@ export class AgyAgentProvider implements IAgentSDKProvider {
             }
           }
 
-          // Seeding: a replay whose context pushes the prompt above 180 KB
-          // is written into agy's conversation store as steps; only the
-          // newest message is typed. The seeded conversation is resumed with
-          // --conversation like a native continuation.
+          // Seeding (opt-in via seedOversizedReplay): a replay whose context
+          // pushes the prompt above 180 KB can be written into agy's
+          // conversation store as steps so only the newest message is typed.
+          // Disabled by default so disclaude never mutates agy's internal DB
+          // unless explicitly enabled.
           let seeded = false;
           const contextText = [continuationContext, replayHistory].filter(Boolean).join('\n\n');
-          if (decision.mode === 'replay' && contextText) {
+          if (this.opts.seedOversizedReplay === true && decision.mode === 'replay' && contextText) {
             let combinedBytes: number;
             let overLimit = false;
             try {
