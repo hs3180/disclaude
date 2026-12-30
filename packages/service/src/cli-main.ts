@@ -62,6 +62,7 @@ import { waitForStartupReadiness } from './channels/feishu/dns-readiness.js';
 import { createChannelCallbacksFactory } from './utils/channel-handlers.js';
 import { ServiceTurnRecoveryStore } from './service-turn-recovery.js';
 import { BackgroundAgentTasks } from './agents/background-agent-tasks.js';
+import { AgentTaskEntry } from './agents/agent-task-entry.js';
 import { createTaskParentReporter } from './agents/background-task-parent.js';
 import { GoalExecutionService } from './goals/goal-execution-service.js';
 import { createGoalBoardTurnTools } from './goals/goal-board-tools.js';
@@ -996,6 +997,9 @@ export async function main(): Promise<void> {
       )
     ),
   });
+  // Issue #5549: the standalone subtask entry (CLI `agent_task_*` + built-in skill)
+  // reuses the F5 owner; identity comes from the chat's active verified turn.
+  const agentTaskEntry = new AgentTaskEntry({ owner: backgroundTasks, projectManager });
 
   // Create ChannelLifecycleManager (Issue #1594 Phase 3)
   const lifecycleManager = new ChannelLifecycleManager(channelManager, {
@@ -1047,7 +1051,9 @@ export async function main(): Promise<void> {
 
     try {
       // Drain owned background children (settled records persist) before the
-      // pool and channels go away.
+      // pool and channels go away. The standalone entry closes first: it refuses
+      // new tasks and settles the handles it owns (Issue #5549).
+      await agentTaskEntry.close();
       await backgroundTasks.close();
       await goalExecution?.close();
       // T-089 (#5197): stop the research comment watch session loop.
@@ -1225,6 +1231,8 @@ export async function main(): Promise<void> {
         }
         return channel.requestPrivateWorkflow(request);
       });
+      // Issue #5549: REST face of the standalone subtask entry (same entry the CLI uses).
+      httpApiServer.setAgentTaskEntry(agentTaskEntry);
 
       // #5591 G1: REST entry for the ask half of a task question. The body's
       // identity is only a claim — the host binds it to the live Goal turn of

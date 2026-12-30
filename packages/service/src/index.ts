@@ -127,6 +127,8 @@ export { AgentTaskRunner, type AgentTaskRequest, type AgentTaskResult, type Agen
 // Issue #5603: shared read-only history backend for the CLI subcommand and REST route.
 export { queryChatHistory, type HistoryQueryOptions, type HistoryQueryResult, type HistoryMessage, type HistoryDay } from './history/history-query.js';
 export { BackgroundAgentTasks, type BackgroundAgentTaskHandle, type BackgroundAgentTaskOptions, type BackgroundAgentTaskRequest } from './agents/background-agent-tasks.js';
+// Issue #5549: the CLI + built-in skill entry for explicit subtasks outside any Goal loop or board.
+export { AgentTaskEntry, AgentTaskEntryError, type AgentTaskEntryAccepted, type AgentTaskEntryErrorCode, type AgentTaskEntryOptions, type AgentTaskEntryRequest, type AgentTaskEntryResult, type AgentTaskEntryStopResult } from './agents/agent-task-entry.js';
 export { NativeGoalExecutor, type NativeGoalSource, type NativeGoalExecutorOptions } from './agents/native-goal-executor.js';
 export type { NativeGoalReport } from './agents/goal-report-tool.js';
 export { ChatAgent } from './agents/chat-agent.js';

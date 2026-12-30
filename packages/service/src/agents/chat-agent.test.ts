@@ -157,6 +157,7 @@ vi.mock('../services/debug-group-service.js', () => ({
 import { ChatAgent, HEARTBEAT_TIMER_SILENCE_MS, PROGRESS_HEARTBEAT_TICK_MS } from './chat-agent.js';
 import { createChannelCallbacksFactory, createDefaultMessageHandler } from '../utils/channel-handlers.js';
 import { registerFeishuInputSource, readVerifiedInputSource } from './input-provenance.js';
+import { readActiveVerifiedTurn } from './verified-turn.js';
 import type { WiredContext } from '../channel-lifecycle-manager.js';
 import { MessageRouter, TurnSupersededError, LiveInputRejectedError,
   type IChannel, type OutgoingMessage, type IncomingMessage, type StreamingUserMessage } from '@disclaude/core';
@@ -445,6 +446,76 @@ describe('ChatAgent (service)', () => {
           inputMessageId: 'om-media-file', sourceMessageId: 'om-media', threadRootId: 'om-topic' });
         expect(input.message.content).not.toContain('verifiedFeishuInput');
       } finally { finish?.(); agent.reset(); ChatAgent.prototype.dispose.call(agent); }
+    });
+
+    it('serves a verified human turn only while its native turn runs, never a queued input (Issue #5549)', async () => {
+      let firstTurnEvent!: () => void;
+      let endFirstTurn!: () => void;
+      const agent = chatAgent;
+      (agent as any).createQueryStream = () => ({ handle: { close: vi.fn(), cancel: vi.fn() },
+        iterator: (async function* () {
+          await new Promise<void>(resolve => { firstTurnEvent = resolve; });
+          yield { parsed: { type: 'text', content: 'working' }, raw: {} };
+          await new Promise<void>(resolve => { endFirstTurn = resolve; });
+          yield { parsed: { type: 'result', content: '✅ Complete' }, raw: {} };
+        })() });
+      const agentPool = { getOrCreateChatAgent: () => agent };
+      const router = new MessageRouter({ handler: new AgentPoolMessageHandler({ agentPool,
+        callbacksFactory: () => callbacks, logger: (agent as any).logger }) });
+      const channel = { sendMessage: vi.fn() } as unknown as IChannel;
+      const context = { inputMessageRouter: router, agentPool, callbacks: () => callbacks,
+        logger: (agent as any).logger } as unknown as WiredContext;
+      const handle = createDefaultMessageHandler(channel, context, { channelName: 'Feishu' });
+      const incoming = (messageId: string, userId: string, content: string): IncomingMessage =>
+        ({ messageId, chatId: 'oc_test_chat', userId, content, messageType: 'text' });
+      const first = incoming('om-turn-first', 'ou-first-actor', 'Run the check');
+      const second = incoming('om-turn-second', 'ou-second-actor', 'Then run the other one');
+      registerFeishuInputSource(first, 'om-turn-first-source', 'user');
+      registerFeishuInputSource(second, 'om-turn-second-source', 'user');
+      try {
+        await handle(first);
+        await vi.waitFor(() => expect((agent as any).channel.push).toHaveBeenCalledOnce());
+        // Queued for the iterator but not yet taken up: no turn is being served.
+        expect(readActiveVerifiedTurn('oc_test_chat')).toBeUndefined();
+        firstTurnEvent();
+        await vi.waitFor(() => expect(readActiveVerifiedTurn('oc_test_chat')).toMatchObject(
+          { chatId: 'oc_test_chat', actorId: 'ou-first-actor', sourceMessageId: 'om-turn-first-source' }));
+        await handle(second);
+        await vi.waitFor(() => expect((agent as any).channel.push).toHaveBeenCalledTimes(2));
+        // The second input waits behind the running turn and must not replace its identity.
+        expect(readActiveVerifiedTurn('oc_test_chat')).toMatchObject({ actorId: 'ou-first-actor' });
+        endFirstTurn();
+        // The settled turn is no longer served: a later CLI call cannot ride on it.
+        await vi.waitFor(() => expect(readActiveVerifiedTurn('oc_test_chat')).toBeUndefined());
+      } finally {
+        firstTurnEvent?.(); endFirstTurn?.();
+        (agent as any).activeTurnMessageId = undefined;
+        agent.reset(); ChatAgent.prototype.dispose.call(agent);
+      }
+    });
+
+    it('never registers a turn whose input carries no verified source (Issue #5549)', async () => {
+      const cb = { ...createMockCallbacks(), requestAgentInput: vi.fn().mockResolvedValue(undefined) };
+      const agent = new ChatAgent({ chatId: 'unverified-chat', callbacks: cb, apiKey: 'test', model: 'test' });
+      let firstTurnEvent!: () => void;
+      let endTurn!: () => void;
+      (agent as any).createQueryStream = () => ({ handle: { close: vi.fn(), cancel: vi.fn() },
+        iterator: (async function* () {
+          await new Promise<void>(resolve => { firstTurnEvent = resolve; });
+          yield { parsed: { type: 'text', content: 'working' }, raw: {} };
+          await new Promise<void>(resolve => { endTurn = resolve; });
+          yield { parsed: { type: 'result', content: '✅ Complete' }, raw: {} };
+        })() });
+      try {
+        // A sender ID without an in-process verified source is only a label.
+        await agent.processMessage({ chatId: 'unverified-chat', payload: 'Run the check', messageId: 'om-unverified',
+          senderOpenId: 'ou-claimed-actor' });
+        firstTurnEvent();
+        await vi.waitFor(() => expect((agent as any).activeTurnMessageId).toBe('om-unverified'));
+        expect(readActiveVerifiedTurn('unverified-chat')).toBeUndefined();
+        endTurn();
+        await vi.waitFor(() => expect((agent as any).activeTurnMessageId).toBeUndefined());
+      } finally { firstTurnEvent?.(); endTurn?.(); agent.reset(); ChatAgent.prototype.dispose.call(agent); }
     });
 
     it('rejects asynchronous questions for a one-shot task before claiming card delivery', async () => {
