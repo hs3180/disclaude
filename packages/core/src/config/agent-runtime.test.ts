@@ -263,7 +263,7 @@ describe('validateAgentRuntimes', () => {
     if (!result.ok) {
       expect(result.errors).toEqual(
         expect.arrayContaining([
-          'agents.default.agentBackend must be one of: claude, pi, codex, dsh, miniswe',
+          'agents.default.agentBackend must be one of: claude, pi, codex, dsh, miniswe, agy',
           'agents.default.model must be a non-empty string',
         ])
       );
@@ -319,15 +319,21 @@ describe('orthogonal dimension switching helpers (Issue #5255)', () => {
         reason: expect.stringContaining('miniswe'),
       });
     });
+
+    it('accepts agy with or without an llm api binding (own Google login)', () => {
+      expect(backendLlmCompatibility('agy', {})).toEqual({ ok: true });
+      expect(backendLlmCompatibility('agy', anthropicBinding)).toEqual({ ok: true });
+      expect(backendLlmCompatibility('agy', openaiBinding)).toEqual({ ok: true });
+    });
   });
 
   it('switchableBackendsFor lists every backend the binding can serve', () => {
-    expect(switchableBackendsFor({ ...anthropicBinding, apiBaseUrl: 'http://127.0.0.1:9' })).toEqual(['claude', 'pi', 'dsh', 'miniswe']);
-    expect(switchableBackendsFor(openaiBinding)).toEqual(['pi', 'codex', 'dsh', 'miniswe']);
+    expect(switchableBackendsFor({ ...anthropicBinding, apiBaseUrl: 'http://127.0.0.1:9' })).toEqual(['claude', 'pi', 'dsh', 'miniswe', 'agy']);
+    expect(switchableBackendsFor(openaiBinding)).toEqual(['pi', 'codex', 'dsh', 'miniswe', 'agy']);
     // without a baseUrl only the protocol-bound backends remain
-    expect(switchableBackendsFor(anthropicBinding)).toEqual(['claude', 'pi']);
+    expect(switchableBackendsFor(anthropicBinding)).toEqual(['claude', 'pi', 'agy']);
     // A codex-style singleton has no api binding to carry along.
-    expect(switchableBackendsFor({})).toEqual(['codex']);
+    expect(switchableBackendsFor({})).toEqual(['codex', 'agy']);
   });
 
   describe('isValidModelForBackend', () => {

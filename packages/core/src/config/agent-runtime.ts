@@ -22,6 +22,7 @@ export const SWITCHABLE_BACKENDS: readonly AgentBackend[] = [
   'codex',
   'dsh',
   'miniswe',
+  'agy',
 ];
 
 /**
@@ -76,6 +77,10 @@ export function backendLlmCompatibility(
       return binding.apiProtocol && binding.apiBaseUrl
         ? { ok: true }
         : { ok: false, reason: 'the miniswe backend requires an llm api with both protocol and baseUrl (endpoint/model/credentials live on the bound llm)' };
+    case 'agy':
+      // #5807: Antigravity owns its Google sign-in and quota in an isolated
+      // HOME; the bound llm connection (if any) is never sent to Google.
+      return { ok: true };
   }
 }
 
@@ -248,7 +253,7 @@ export function validateAgentRuntimes(
     }
     const preset = raw as Partial<AgentRuntime>;
     if (!VALID_BACKENDS.has(preset.agentBackend as AgentBackend)) {
-      errors.push(`agents.${name}.agentBackend must be one of: claude, pi, codex, dsh, miniswe`);
+      errors.push(`agents.${name}.agentBackend must be one of: claude, pi, codex, dsh, miniswe, agy`);
     }
     if (
       typeof preset.model !== 'string' ||
