@@ -65,7 +65,7 @@ from Google's release manifest:
 ```bash
 disclaude harness install agy
 disclaude harness login agy     # prints the Google sign-in link, then accepts the pasted code
-disclaude harness check agy
+disclaude harness list          # install state of every harness, agy included
 disclaude harness doctor agy    # version, login state, models and usage
 ```
 
