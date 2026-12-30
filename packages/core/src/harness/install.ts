@@ -27,6 +27,19 @@ import {
   npmGlobalPrefix,
   resolveNodeModules,
 } from './detect.js';
+import {
+  agyIsolatedHome,
+  agyManagedBinary,
+  agyManagedDir,
+  AGY_MANUAL_INSTALL,
+  AGY_MIN_VERSION,
+  fetchAgyManifest,
+  findAgyBinary,
+  installAgyRelease,
+  readAgyVersionFile,
+  type AgyManifest,
+  type FetchLike,
+} from './agy.js';
 import type { HarnessId, ProcessRunner, RunnerResult } from './types.js';
 
 export type InstallAction = 'install' | 'upgrade' | 'repair' | 'skip';
@@ -65,6 +78,8 @@ export interface InstallPlan {
   writes: string[];
   permissionNote: string;
   notes: string[];
+  /** Non-npm managed download payload for script targets (agy). */
+  scriptInstall?: { manifest: AgyManifest; binPath: string };
 }
 
 export interface PlanOptions {
@@ -76,6 +91,10 @@ export interface PlanOptions {
   coreDir?: string;
   flagVersion?: string;
   registry?: string;
+  /** Injectable Antigravity manifest (tests); defaults to the official server. */
+  agyManifest?: AgyManifest;
+  /** Injectable manifest fetch (tests). */
+  fetchImpl?: FetchLike;
 }
 
 const quote = (value: string): string => (/^[^'\s]+$/.test(value) ? value : `'${value}'`);
@@ -103,6 +122,95 @@ export async function planHarnessInstall(
 ): Promise<InstallPlan> {
   const entry = harnessCatalog(id);
   const coreDir = options.coreDir ?? corePackageDir();
+  if (entry.installTarget === 'script') {
+    // agy: managed copy downloaded from Google's release manifest, never npm.
+    const manifest = options.agyManifest ?? (await fetchAgyManifest(options.env, { fetchImpl: options.fetchImpl }));
+    const requested = resolveHarnessVersion(id, {
+      flagVersion: options.flagVersion,
+      env: options.env,
+    });
+    if (requested.overridden && requested.value !== manifest.version) {
+      throw new Error(
+        `Antigravity's release manifest serves agy ${manifest.version}, not ${requested.value} (${requested.source}). ` +
+          `Remove the override or set it to ${manifest.version}; the manifest always installs the vendor's current verified build.`
+      );
+    }
+    const targetVersion: ResolvedVersion = {
+      value: manifest.version,
+      source: requested.overridden
+        ? `Antigravity official release manifest (matches ${requested.source})`
+        : 'Antigravity official release manifest',
+      overridden: requested.overridden,
+    };
+    const binPath = agyManagedBinary(agyManagedDir(options.env));
+    const managedExists = existsSync(binPath);
+    const installedVersion = managedExists ? readAgyVersionFile(binPath) : '';
+    const pathBinary = findAgyBinary(options.env);
+    let action: InstallAction;
+    let reason: string;
+    if (!managedExists) {
+      action = installedVersion ? 'repair' : 'install';
+      reason = installedVersion
+        ? `managed agy binary is missing from ${agyManagedDir(options.env)} while its version file records ${installedVersion}; reinstalling ${manifest.version}`
+        : `no managed agy copy in ${agyManagedDir(options.env)}${ 
+          pathBinary && pathBinary !== binPath ? ` (found \`agy\` at ${pathBinary}; disclaude still installs its own verified copy)` : ''}`;
+    } else if (installedVersion === manifest.version) {
+      action = 'skip';
+      reason = `managed agy ${installedVersion} is already installed at ${binPath}`;
+    } else {
+      action = 'upgrade';
+      reason = installedVersion
+        ? `managed agy ${installedVersion} is installed at ${binPath}, target is ${manifest.version}`
+        : `managed agy at ${binPath} has no recorded version, target is ${manifest.version}`;
+    }
+    const targets: InstallPlanTarget[] = [
+      { name: 'agy', version: manifest.version, current: installedVersion || undefined },
+    ];
+    const notes = [
+      `Source: ${manifest.url} (platform ${manifest.platform}); sha512 verified before anything replaces ${binPath}.`,
+      `Minimum supported agy is ${AGY_MIN_VERSION} (conversation flags need 1.5.20, usage JSON needs 1.5.22).`,
+      `Isolated per-account HOME: ${agyIsolatedHome(options.env)} (file-backed token storage; AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1, AGY_CLI_DISABLE_AUTO_UPDATE=true).`,
+      `Next: run \`disclaude harness login agy\`; manual install equivalent: ${AGY_MANUAL_INSTALL}`,
+    ];
+    if (action === 'skip') {
+      return {
+        harness: id,
+        action,
+        reason,
+        sourceTree: false,
+        packageManager: 'npm',
+        command: '(nothing to run)',
+        program: '',
+        args: [],
+        cwd: options.installRoot,
+        targets,
+        version: targetVersion,
+        writes: [],
+        permissionNote:
+          'No changes; the managed agy copy already matches the manifest version. No npm packages, project dependencies or lockfiles are touched.',
+        notes,
+      };
+    }
+    return {
+      harness: id,
+      action,
+      reason,
+      sourceTree: false,
+      packageManager: 'npm',
+      command: `download ${manifest.url} (sha512 verified) -> ${binPath}`,
+      program: 'agy-managed-download',
+      args: [manifest.url],
+      cwd: options.installRoot,
+      targets,
+      version: targetVersion,
+      writes: [binPath, `${binPath}.version`],
+      permissionNote:
+        'Writes only the harness-managed agy copy under your user data directory (override with DISCLAUDE_AGY_INSTALL_DIR). No npm global prefix, project dependencies or lockfiles are touched.',
+      notes,
+      scriptInstall: { manifest, binPath },
+    };
+  }
+
   const claudeBundled = id === 'claude' ? bundledClaudeRuntime(coreDir) : undefined;
   const version = resolveHarnessVersion(id, {
     flagVersion: options.flagVersion,
@@ -297,6 +405,9 @@ export interface ExecuteOptions {
   assumeYes?: boolean;
   /** Returns whether to proceed; the plan is shown for an informed choice. */
   confirm?: (plan: InstallPlan) => Promise<boolean>;
+  /** Injectable Antigravity download fetch and binary verification (tests). */
+  fetchImpl?: FetchLike;
+  verifyRun?: (binary: string, args: string[]) => Promise<RunnerResult>;
 }
 
 const ACTION_STATUS: Record<
@@ -321,6 +432,32 @@ export async function runHarnessInstall(
   }
   if (!options.assumeYes && options.confirm && !(await options.confirm(plan))) {
     return { status: 'aborted', plan, executed: false, abortReason: 'not confirmed' };
+  }
+  if (plan.scriptInstall) {
+    const verifyRun =
+      options.verifyRun ??
+      ((binary: string, args: string[]) => options.runner.run(binary, args, { timeoutMs: 30_000 }));
+    try {
+      const installed = await installAgyRelease({
+        manifest: plan.scriptInstall.manifest,
+        binPath: plan.scriptInstall.binPath,
+        fetchImpl: options.fetchImpl,
+        verifyRun,
+      });
+      return {
+        status: ACTION_STATUS[plan.action],
+        plan,
+        executed: true,
+        process: { code: 0, stdoutTail: `installed agy ${installed.version} at ${installed.path}`, stderrTail: '' },
+      };
+    } catch (error) {
+      return {
+        status: 'failed',
+        plan,
+        executed: false,
+        failure: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
   const result: RunnerResult = await options.runner.run(plan.program, plan.args, {
     cwd: plan.cwd,

@@ -2038,8 +2038,9 @@ describe('ChatSessionPool orthogonal dimension switches (Issue #5255)', () => {
         ok: false,
         error: expect.stringContaining('anthropic-protocol'),
         // #5338: the OpenAI-protocol binding can also serve codex (#5006's
-        // miniswe needs a baseUrl and stays out).
-        options: ['pi', 'codex'],
+        // miniswe needs a baseUrl and stays out). agy is subscription-backed
+        // and needs no llm binding (#5807).
+        options: ['pi', 'codex', 'agy'],
       });
       expect(old.dispose).not.toHaveBeenCalled();
       expect(pool.get('chat-openai')).toBe(old);
@@ -2058,7 +2059,7 @@ describe('ChatSessionPool orthogonal dimension switches (Issue #5255)', () => {
       expect(pool.switchAgentBackend('chat-unknown', 'nope' as 'claude')).toMatchObject({
         ok: false,
         error: expect.stringContaining('Unknown agent backend'),
-        options: ['claude', 'pi', 'codex', 'dsh', 'miniswe'],
+        options: ['claude', 'pi', 'codex', 'dsh', 'miniswe', 'agy'],
       });
     } finally { pool.disposeAll(); }
   });
@@ -2230,7 +2231,7 @@ describe('ChatSessionPool orthogonal dimension switches (Issue #5255)', () => {
             expect(pool.switchAgentBackend('solo-codex', 'pi')).toMatchObject({
               ok: false,
               error: expect.stringContaining('api connection'),
-              options: ['codex'],
+              options: ['codex', 'agy'],
             });
             expect(pool.getActiveAgentRuntime('solo-codex')).toEqual({
               name: 'default', agentBackend: 'codex', model: 'gpt-5.6',
