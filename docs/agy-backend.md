@@ -178,10 +178,13 @@ Conversation helpers exported for snapshot/branch/fork workflows:
   processes spin up or churn on a timer; active conversations still reuse their live TUI
   across turns within `spareTtlMs` (default 10 min). Set `spareCount: 1..3` to opt into
   pre-starting fresh TUI spares.
-- **Streaming**: commentary partials are coalesced into progress messages; tool calls/results
-  are emitted as `tool_use`/`tool_progress`/`tool_result` messages (visible to the debug group)
-  and not posted as chat text; the final answer is followed by a `result` carrying the session
-  id and the cumulative usage **delta** (agy counters are cumulative per conversation).
+- **Streaming**: internal thinking stays private (it still refreshes activity/idle timers,
+  matching the other harnesses); only new user-facing narration text preceding a tool call is
+  emitted once as `commentary`. Tool calls/results are emitted as
+  `tool_use`/`tool_progress`/`tool_result` messages (visible to the debug group) and not
+  posted as chat text; the final answer is emitted once and followed by a `result` carrying
+  the session id and the cumulative usage **delta** (agy counters are cumulative per
+  conversation).
 
 ## Configuration reference
 

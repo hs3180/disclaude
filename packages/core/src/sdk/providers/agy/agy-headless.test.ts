@@ -705,6 +705,99 @@ describe('AgyAgentProvider', () => {
     }
   });
 
+  it('never emits internal thinking as commentary and deduplicates cumulative narration across tools', async () => {
+    const { binary, home, root } = fixture();
+    const env = { ...process.env, PATH: process.env.PATH ?? '' };
+    const provider = new AgyAgentProvider({
+      binary,
+      home,
+      env,
+      transport: 'tui',
+      ptyAvailable: () => true,
+      spareCount: 0,
+      runTuiTurn: (options) => {
+        const cid = 'conv-quiet-thinking';
+        const dir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(conversationDb(home, cid)!, 'store');
+        const transcriptFile = transcriptPath(home, cid);
+        mkdirSync(join(transcriptFile, '..'), { recursive: true });
+        writeFileSync(
+          transcriptFile,
+          `${JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            content: 'all done',
+            tool_calls: [],
+          })}\n`
+        );
+        // Heavy internal thinking before any text or tool call must stay private.
+        options.onEvent?.({
+          type: 'partial',
+          text: '',
+          thinking: 'internal thought 1 '.repeat(30),
+        });
+        options.onEvent?.({
+          type: 'partial',
+          text: 'Checking logs',
+          thinking: `${'internal thought 1 '.repeat(30)}more thinking`,
+        });
+        options.onEvent?.({ type: 'tool_use', id: 't1', name: 'read_file', input: { path: 'a' } });
+        options.onEvent?.({ type: 'tool_result', id: 't1', name: 'read_file', output: 'ok' });
+        // liveReply returns cumulative text + growing thinking: prior narration must not repeat.
+        options.onEvent?.({
+          type: 'partial',
+          text: 'Checking logs',
+          thinking: `${'internal thought 1 '.repeat(30)}${'still thinking '.repeat(30)}`,
+        });
+        options.onEvent?.({ type: 'tool_use', id: 't2', name: 'read_file', input: { path: 'b' } });
+        options.onEvent?.({ type: 'tool_result', id: 't2', name: 'read_file', output: 'ok' });
+        // New narration appended to cumulative text emits only the new delta once.
+        options.onEvent?.({
+          type: 'partial',
+          text: 'Checking logs\n\nRunning tests',
+          thinking: 'final thought '.repeat(30),
+        });
+        options.onEvent?.({
+          type: 'tool_use',
+          id: 't3',
+          name: 'run_command',
+          input: { cmd: 'test' },
+        });
+        options.onEvent?.({ type: 'tool_result', id: 't3', name: 'run_command', output: 'pass' });
+        options.onEvent?.({
+          type: 'partial',
+          text: 'Checking logs\n\nRunning tests\n\nall done',
+          thinking: 'wrapped up',
+        });
+        return Promise.resolve({
+          outcome: 'success',
+          text: 'all done',
+          conversationId: cid,
+          lastStep: 3,
+          transcriptLines: 1,
+          durationMs: 5,
+        });
+      },
+    });
+    try {
+      const messages = await runStream(provider, [user('check it')], {
+        cwd: root,
+        sessionKey: 'chat-quiet',
+      });
+      const texts = messages
+        .filter((m) => m.type === 'text')
+        .map((m) => `${m.metadata?.phase}:${m.content}`);
+      expect(texts).toEqual([
+        'commentary:Checking logs',
+        'commentary:Running tests',
+        'final_answer:all done',
+      ]);
+    } finally {
+      provider.dispose();
+    }
+  });
+
   it("seeds an oversized replay into agy's conversation store when seedOversizedReplay is enabled", async () => {
     if (!canSeedConversation()) {
       return;

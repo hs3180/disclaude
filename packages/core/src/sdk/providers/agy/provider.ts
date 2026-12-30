@@ -159,56 +159,6 @@ interface TurnFiles {
   cleanup: () => void;
 }
 
-/**
- * Coalesce streaming text into bounded commentary progress messages. TUI
- * partials are cumulative (the whole current reply), headless deltas are
- * increments; both funnel through here so chat never receives a message per
- * token.
- */
-class CommentaryCoalescer {
-  private lastFull = '';
-  private pending = '';
-  private lastFlush = 0;
-
-  constructor(
-    private readonly intervalMs = 1_500,
-    private readonly minChars = 400
-  ) {}
-
-  pushCumulative(text: string, now = Date.now()): string | null {
-    let delta = '';
-    if (text.startsWith(this.lastFull)) {
-      delta = text.slice(this.lastFull.length);
-    } else if (text !== this.lastFull) {
-      delta = text;
-    }
-    this.lastFull = text;
-    return this.add(delta, now);
-  }
-
-  pushDelta(text: string, now = Date.now()): string | null {
-    return this.add(text, now);
-  }
-
-  private add(delta: string, now: number): string | null {
-    if (!delta) {
-      return null;
-    }
-    this.pending += delta;
-    if (this.pending.length >= this.minChars || now - this.lastFlush >= this.intervalMs) {
-      return this.flush(now);
-    }
-    return null;
-  }
-
-  flush(now = Date.now()): string | null {
-    const out = this.pending;
-    this.pending = '';
-    this.lastFlush = now;
-    return out.trim() ? out : null;
-  }
-}
-
 const defaultRunner: ProcessRunner = {
   run(command, args, options = {}) {
     return new Promise((res) => {
@@ -686,7 +636,6 @@ export class AgyAgentProvider implements IAgentSDKProvider {
         },
         signal: AbortSignal
       ): Promise<TurnOutcome> => {
-        const thoughtCoalescer = new CommentaryCoalescer();
         const emitCommentary = (text: string): void => {
           push({
             type: 'text',
@@ -695,26 +644,20 @@ export class AgyAgentProvider implements IAgentSDKProvider {
             metadata: { phase: 'commentary' },
           });
         };
-        // The reply text streams as cumulative partials. Holding it until a
-        // tool event proves it was narration keeps a plain answer from being
-        // delivered twice (commentary + final_answer with the same text).
-        let pendingText = '';
+        // `partial.text` is cumulative across all model steps in the turn
+        // (liveReply joins every step's text). Track what has already been
+        // delivered as commentary so each new narration delta is emitted at
+        // most once — and only when a tool event proves it was intermediate
+        // narration rather than the final answer. Internal `partial.thinking`
+        // is never published as user-visible commentary (matching claude,
+        // codex, deepseek and pi; activity heartbeats stay intact in the TUI
+        // transport).
+        let latestText = '';
+        let deliveredText = '';
         const emitTool = (event: AgyTuiEvent): void => {
           if (event.type === 'partial') {
             if (event.text) {
-              const thought = thoughtCoalescer.flush(this.now());
-              if (thought) {
-                emitCommentary(thought);
-              }
-              pendingText = event.text;
-              return;
-            }
-            const delta = thoughtCoalescer.pushCumulative(
-              event.thinking ? `… ${event.thinking}` : '',
-              this.now()
-            );
-            if (delta) {
-              emitCommentary(delta);
+              latestText = event.text;
             }
             return;
           }
@@ -726,12 +669,14 @@ export class AgyAgentProvider implements IAgentSDKProvider {
             });
             return;
           }
-          const flush = thoughtCoalescer.flush(this.now());
-          if (flush) {
-            emitCommentary(flush);
+          let delta = '';
+          if (latestText !== deliveredText) {
+            delta = latestText.startsWith(deliveredText)
+              ? latestText.slice(deliveredText.length)
+              : latestText;
+            deliveredText = latestText;
           }
-          const narration = pendingText.trim();
-          pendingText = '';
+          const narration = delta.trim();
           if (narration) {
             emitCommentary(narration);
           }
@@ -810,10 +755,6 @@ export class AgyAgentProvider implements IAgentSDKProvider {
           sparePool: this.sparePool,
         };
         const result: AgyTuiTurnResult = await this.runTui(turnOptions);
-        const flushed = thoughtCoalescer.flush(this.now());
-        if (flushed && result.outcome === 'success') {
-          emitCommentary(flushed);
-        }
         return {
           kind: result.outcome,
           text: result.text,
