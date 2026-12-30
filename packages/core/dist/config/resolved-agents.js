@@ -354,6 +354,7 @@ export function resolveConfiguredAgents(config) {
                     'keepConversationMs',
                     'maxConversations',
                     'mcpTools',
+                    'seedOversizedReplay',
                 ];
                 for (const key of Object.keys(agent.agy)) {
                     if (!allowedAgy.includes(key)) {
@@ -378,6 +379,10 @@ export function resolveConfiguredAgents(config) {
                 }
                 if (agent.agy.mcpTools !== undefined && typeof agent.agy.mcpTools !== 'boolean') {
                     errors.push(`${field}.agy.mcpTools must be a boolean`);
+                }
+                if (agent.agy.seedOversizedReplay !== undefined &&
+                    typeof agent.agy.seedOversizedReplay !== 'boolean') {
+                    errors.push(`${field}.agy.seedOversizedReplay must be a boolean`);
                 }
                 for (const key of ['timeoutMs', 'idleTimeoutMs', 'turnStallMs', 'keepConversationMs']) {
                     const value = agent.agy[key];

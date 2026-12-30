@@ -16,11 +16,12 @@ agents:
       timeoutMs: 900000
       idleTimeoutMs: 240000
       turnStallMs: 10000
-      spareCount: 1       # 0..3 pre-started TUI spares
+      spareCount: 0       # 0..3 pre-started TUI spares (default 0: no idle background spares)
       spareTtlMs: 600000
       keepConversationMs: 86400000
       maxConversations: 32
       mcpTools: true
+      seedOversizedReplay: false # opt-in: write >180 KB replay history into agy's SQLite store
       # binary: /absolute/path/to/agy
       # home: /absolute/path/to/isolated-agy-home
 ```
@@ -113,17 +114,18 @@ are not offered.
 
 ## Input handling
 
-- **Cloak**: user-visible text that would trip agy's "turned away" checks is reworded before
-  pasting; slash commands (`/help`, `/model`, …) are defused with a U+2060 word joiner so agy
-  types them as message text instead of running its own commands.
+- **Slash-command defusal**: slash commands (`/help`, `/model`, …) are defused with a U+2060
+  word joiner so agy types them as message text instead of running its own CLI commands; user
+  prose is otherwise passed faithfully without anti-detection rewriting.
 - **Attachments**: image blocks are written to a private temp directory (`0700`/`0600`) and
   their paths are pasted so agy attaches them as native media; temp files are removed when the
   turn ends.
 - **192 KB limit**: agy refuses a message above 192 KB. Prompts are split into ≤180 KB chunks
-  for pasting; anything that still cannot fit fails as `413 request_too_large`. For a fresh
-  replay whose prior conversation pushes it above 180 KB, the provider writes the earlier turns
-  into agy's own conversation SQLite store as steps (user/model) and resumes that conversation
-  with `--conversation`, so only the newest message is typed.
+  for pasting; anything that still cannot fit fails as `413 request_too_large`. When
+  `seedOversizedReplay: true` is explicitly enabled, a fresh replay whose prior conversation
+  pushes it above 180 KB is written into agy's own conversation SQLite store as steps
+  (user/model) and resumed with `--conversation`, so only the newest message is typed (disabled
+  by default so disclaude does not mutate agy's internal SQLite store).
 
 ## Conversations, continuation and replay
 
@@ -172,12 +174,17 @@ Conversation helpers exported for snapshot/branch/fork workflows:
 - **Model validation**: `agy models` is probed once per binary+home (cached) and an explicitly
   configured model is checked before launch; an unavailable model fails fast with the available
   list (400 `invalid_request_error`) and no agy process starts.
-- **Spare TUI instances**: up to `spareCount` (max 3, default 1) fresh agy TUI processes are
-  pre-started and reused for new conversations, bounded by `spareTtlMs` (default 10 min).
-- **Streaming**: commentary partials are coalesced into progress messages; tool calls/results
-  are emitted as `tool_use`/`tool_progress`/`tool_result` messages (visible to the debug group)
-  and not posted as chat text; the final answer is followed by a `result` carrying the session
-  id and the cumulative usage **delta** (agy counters are cumulative per conversation).
+- **Spare TUI instances**: disabled by default (`spareCount: 0`) so no idle background agy
+  processes spin up or churn on a timer; active conversations still reuse their live TUI
+  across turns within `spareTtlMs` (default 10 min). Set `spareCount: 1..3` to opt into
+  pre-starting fresh TUI spares.
+- **Streaming**: internal thinking stays private (it still refreshes activity/idle timers,
+  matching the other harnesses); only new user-facing narration text preceding a tool call is
+  emitted once as `commentary`. Tool calls/results are emitted as
+  `tool_use`/`tool_progress`/`tool_result` messages (visible to the debug group) and not
+  posted as chat text; the final answer is emitted once and followed by a `result` carrying
+  the session id and the cumulative usage **delta** (agy counters are cumulative per
+  conversation).
 
 ## Configuration reference
 
@@ -193,12 +200,13 @@ Conversation helpers exported for snapshot/branch/fork workflows:
 | `idleTimeoutMs` | `240000` | Silent-turn idle timeout |
 | `turnStallMs` | `10000` | DONE transcript wait under an untrusted screen |
 | `approvalPolicy` | `ask` | `ask` \| `allow` \| `deny` |
-| `spareCount` | `1` | Pre-started TUI spares, 0..3 |
+| `spareCount` | `0` | Pre-started idle TUI spares, 0..3 (default 0: opt-in) |
 | `spareTtlMs` | `600000` | Spare idle lifetime |
 | `maxParked` | — | Max parked conversations kept for continuation |
 | `keepConversationMs` | `86400000` | Session record retention |
 | `maxConversations` | `32` | Conversations retained in the store |
 | `mcpTools` | `true` | Offer disclaude host tools via the `tools` MCP server |
+| `seedOversizedReplay` | `false` | Opt-in: seed >180 KB replay history directly into agy's SQLite store |
 
 ## Verification status (honest)
 

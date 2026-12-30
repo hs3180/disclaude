@@ -606,6 +606,10 @@ export function runAgyLogin(agy, home, options) {
                 return;
             }
             linkHandled = true;
+            // The link is out: only the wait timer governs from here. A human signing
+            // in with Google easily takes longer than startTimeoutMs, which guards
+            // "no link yet" alone.
+            clearTimeout(startTimer);
             options.onUrl?.(link);
             void options
                 .askCode(link)

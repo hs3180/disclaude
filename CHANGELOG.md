@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.36] - 2026-12-30
+
+### Fixed
+
+- Antigravity CLI (`agy`) backend: login timeout, duplicate plain replies and
+  tighter defaults (#5807; #5813). `disclaude harness login agy` no longer
+  cuts human sign-in off at the 30 s start timeout once the Google sign-in
+  link has been printed; plain answers are delivered once as `final_answer`
+  instead of both `commentary` and `final_answer` (streamed text partials are
+  held until a tool event proves narration). `spareCount` defaults to `0`: no
+  idle blank `agy` TUI spares are pre-started or cycled in the background
+  unless opted in (`spareCount: 1..3`); active conversations still reuse
+  their live TUI within `spareTtlMs`. Native compaction is preserved
+  (`AGY_CLI_AUTO_COMPACT_OVERRIDE=100%` is no longer forced by default; still
+  honored when explicitly set in the parent env). Direct SQLite conversation
+  seeding of oversized (>180 KB) replays is opt-in via
+  `agents.<name>.agy.seedOversizedReplay: true` (default `false`, which
+  returns `413` instead). User prompts are passed faithfully: `cloakUser`
+  anti-detection rewrites are no longer applied to user text and write-in
+  answers, while `defuseSlashCommands` (a U+2060 word joiner after
+  `/command` words) is kept so the TUI does not expand slash commands.
+- Internal `thinking` is no longer streamed as `commentary` by the `agy`
+  provider, and cumulative narration is deduplicated across tool calls
+  (#5807; #5814): only newly appended user-facing narration preceding a tool
+  call is emitted, at most once, and the final answer is emitted once;
+  activity/idle timers are still refreshed on `reply.thinking`, so timeout
+  handling is unchanged.
+
+### Documentation
+
+- `docs/agy-backend.md`: the harness CLI has no `check` subcommand; the
+  diagnostics example now points at `disclaude harness list`, which reports
+  the install state of every harness including agy (#5807; #5812).
+
 ## [0.6.35] - 2026-12-30
 
 ### Added
