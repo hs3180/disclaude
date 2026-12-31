@@ -283,6 +283,14 @@ export interface ChannelCapabilities {
   supportedChannelTools?: string[];
   /** Formats delivered as native playable videos by send_file, when available. */
   nativeVideoFormats?: string[];
+
+  /**
+   * Largest attachment (in bytes) this channel accepts before any platform
+   * call; larger files fail with a local validation error carrying
+   * `attachment_too_large` (never an opaque 500). Omitted = no channel-level
+   * limit advertised (Issue #5788 ①).
+   */
+  maxAttachmentBytes?: number;
 }
 
 /**

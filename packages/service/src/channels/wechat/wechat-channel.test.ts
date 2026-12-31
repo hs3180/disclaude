@@ -9,7 +9,7 @@
  
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { writeFileSync, unlinkSync, mkdtempSync, rmSync } from 'node:fs';
+import { writeFileSync, unlinkSync, mkdtempSync, rmSync, truncateSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -147,7 +147,31 @@ describe('WeChatChannel', () => {
         supportsStreaming: false,
         supportedChannelTools: ['send_text', 'send_file'],
         nativeVideoFormats: ['mp4'],
+        maxAttachmentBytes: 20 * 1024 * 1024,
       });
+    });
+
+    // Issue #5788 ①: the ceiling is public and an over-limit file fails as a
+    // structured LOCAL validation error (code + limits), not an opaque send
+    // failure — and no platform call is attempted.
+    it('should reject an over-limit file locally with attachment_too_large', async () => {
+      const channel = readyChannel();
+      const uploadMedia = vi.fn();
+      (channel as any).client = { uploadMedia, hasToken: mockHasToken };
+      const tmpFile = '/tmp/wechat-test-oversize.mp4';
+      writeFileSync(tmpFile, '');
+      truncateSync(tmpFile, 20 * 1024 * 1024 + 1);
+      try {
+        const error = await (channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: tmpFile })
+          .then(() => undefined, (e: unknown) => e) as { name: string; category: string; context?: Record<string, unknown>; userMessage?: string };
+        expect(error.name).toBe('AppError');
+        expect(error.category).toBe('VALIDATION');
+        expect(error.context).toMatchObject({ code: 'attachment_too_large', limitBytes: 20 * 1024 * 1024, actualBytes: 20 * 1024 * 1024 + 1 });
+        expect(error.userMessage).toContain('20 MiB');
+        expect(uploadMedia).not.toHaveBeenCalled();
+      } finally {
+        unlinkSync(tmpFile);
+      }
     });
   });
 

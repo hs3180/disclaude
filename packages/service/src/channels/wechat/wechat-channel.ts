@@ -18,7 +18,7 @@
  * @see Issue #1556 - WeChat Channel Feature Enhancement
  */
 
-import { buildWelcomeMessage, createLogger, BaseChannel, type OutgoingMessage, type ChannelCapabilities, type IncomingMessage } from '@disclaude/core';
+import { buildWelcomeMessage, createLogger, BaseChannel, AppError, ErrorCategory, ErrorSeverity, type OutgoingMessage, type ChannelCapabilities, type IncomingMessage } from '@disclaude/core';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { WeChatApiClient, WeChatApiError } from './api-client.js';
@@ -404,6 +404,9 @@ export class WeChatChannel extends BaseChannel<WeChatChannelConfig> {
       supportsStreaming: false,
       supportedChannelTools: ['send_text', 'send_file'],
       nativeVideoFormats: ['mp4'],
+      // Issue #5788 ①: the size ceiling is public so callers can validate
+      // before uploading instead of discovering it as an opaque send failure.
+      maxAttachmentBytes: WECHAT_MEDIA_MAX_BYTES,
     };
   }
 
@@ -443,9 +446,20 @@ export class WeChatChannel extends BaseChannel<WeChatChannelConfig> {
     const { filePath } = message;
     const fileName = path.basename(filePath);
 
-    // Read file from disk
+    // Read file from disk. Over-limit files fail LOCALLY (Issue #5788 ①): a
+    // structured validation error with the published ceiling, so the caller
+    // can report "too large" instead of a platform refusal or a 500 — and
+    // nothing reaches the pending-delivery ledger for a file never attempted.
     const stat = await fs.promises.stat(filePath);
-    if (!stat.isFile() || stat.size > WECHAT_MEDIA_MAX_BYTES) { throw new Error('WeChat file must be a regular file no larger than 20 MiB'); }
+    if (!stat.isFile()) { throw new Error('WeChat file must be a regular file'); }
+    if (stat.size > WECHAT_MEDIA_MAX_BYTES) {
+      const limitMiB = Math.round(WECHAT_MEDIA_MAX_BYTES / (1024 * 1024));
+      throw new AppError(`WeChat file exceeds the ${limitMiB} MiB (${WECHAT_MEDIA_MAX_BYTES} bytes) attachment limit`, ErrorCategory.VALIDATION, ErrorSeverity.WARN, {
+        retryable: false,
+        userMessage: `附件超过微信 ${limitMiB} MiB 上限(${stat.size} 字节),未发送`,
+        context: { code: 'attachment_too_large', limitBytes: WECHAT_MEDIA_MAX_BYTES, actualBytes: stat.size, channel: 'wechat' },
+      });
+    }
     const fileData = await fs.promises.readFile(filePath);
     const ext = path.extname(fileName).toLowerCase();
     const imageExtensions = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']);
