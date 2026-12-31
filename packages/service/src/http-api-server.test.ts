@@ -536,6 +536,63 @@ describe('HttpApiServer', () => {
       expect(JSON.parse(body).message).toContain('cdn unreachable');
     });
 
+    // Issue #5788 ②: the "completed, pending delivery" ledger is queryable, so a
+    // caller can tell a refused attachment ("pending") from a delivered one.
+    // "No ledger for this channel" (404) must never read as "nothing pending" (200 []).
+    describe('GET /api/pending-deliveries', () => {
+      const entry = {
+        id: 'p-1', peer: 'peer-a', filePath: '/tmp/out.mp4', sha256: 'a'.repeat(64), fileName: 'out.mp4',
+        kind: 'video' as const, bytes: 21 * 1024 * 1024, classification: 'platform_rejected' as const, apiCode: -2,
+        diagnosticId: 'diag-1', createdAt: '2026-12-08T09:00:00.000Z', attempts: 0, status: 'pending' as const,
+      };
+
+      it('should list a channel ledger with the peer filter passed through (#5788)', async () => {
+        const provider = vi.fn().mockResolvedValue([entry]);
+        server.setPendingDeliveriesProvider(provider);
+        const { statusCode, body } = await dispatch(server, { method: 'GET', url: '/api/pending-deliveries?channelId=wechat&peer=peer-a' });
+        expect(statusCode).toBe(200);
+        expect(provider).toHaveBeenCalledWith('wechat', 'peer-a');
+        const data = JSON.parse(body) as { ok: boolean; channelId: string; deliveries: typeof entry[] };
+        expect(data.ok).toBe(true);
+        expect(data.channelId).toBe('wechat');
+        expect(data.deliveries).toEqual([entry]);
+        expect(data.deliveries[0].status).toBe('pending');
+      });
+
+      it('should distinguish an empty ledger (200 []) from a channel without one (404) (#5788)', async () => {
+        server.setPendingDeliveriesProvider(vi.fn().mockResolvedValue([]));
+        const empty = await dispatch(server, { method: 'GET', url: '/api/pending-deliveries?channelId=wechat' });
+        expect(empty.statusCode).toBe(200);
+        expect(JSON.parse(empty.body)).toEqual({ ok: true, channelId: 'wechat', deliveries: [] });
+
+        server.setPendingDeliveriesProvider(vi.fn().mockResolvedValue(undefined));
+        const unsupported = await dispatch(server, { method: 'GET', url: '/api/pending-deliveries?channelId=feishu:main' });
+        expect(unsupported.statusCode).toBe(404);
+        const data = JSON.parse(unsupported.body) as { ok: boolean; code: string; channelId: string };
+        expect(data.ok).toBe(false);
+        expect(data.code).toBe('channel_unsupported');
+        expect(data.channelId).toBe('feishu:main');
+      });
+
+      it('should reject a request without channelId (400) and without a reader (503) (#5788)', async () => {
+        const missing = await dispatch(server, { method: 'GET', url: '/api/pending-deliveries' });
+        expect(missing.statusCode).toBe(400);
+        expect(JSON.parse(missing.body).code).toBe('channel_required');
+
+        server.setPendingDeliveriesProvider(vi.fn());
+        (server as unknown as { pendingDeliveriesProvider?: unknown }).pendingDeliveriesProvider = undefined;
+        const unavailable = await dispatch(server, { method: 'GET', url: '/api/pending-deliveries?channelId=wechat' });
+        expect(unavailable.statusCode).toBe(503);
+      });
+
+      it('should surface a ledger read failure as 500 without inventing a delivery state (#5788)', async () => {
+        server.setPendingDeliveriesProvider(vi.fn().mockRejectedValue(new Error('Cannot read WeChat pending-delivery.json')));
+        const { statusCode, body } = await dispatch(server, { method: 'GET', url: '/api/pending-deliveries?channelId=wechat' });
+        expect(statusCode).toBe(500);
+        expect(JSON.parse(body)).toEqual({ ok: false, message: 'Cannot read WeChat pending-delivery.json' });
+      });
+    });
+
     it('should include messageId in the response when the handler confirms delivery (#5630)', async () => {
       const mockHandler = vi.fn().mockResolvedValue({
         success: true,

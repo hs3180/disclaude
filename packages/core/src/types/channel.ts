@@ -308,6 +308,35 @@ export const DEFAULT_CHANNEL_CAPABILITIES: ChannelCapabilities = {
 };
 
 /**
+ * Issue #5788 ②: one entry of a channel's durable "completed, pending
+ * delivery" ledger — an artifact that was generated for a peer but whose
+ * platform send was refused. It is queryable so a caller can tell "not yet
+ * delivered" apart from "delivered"; `delivered` only ever means the platform
+ * accepted the send (phone receipt is unverifiable server-side).
+ */
+export interface ChannelPendingDelivery {
+  id: string;
+  /** Raw peer id — it already lives only in the account's owner-only state dir; callers echo it back to filter. */
+  peer: string;
+  filePath: string;
+  sha256: string;
+  fileName: string;
+  kind: 'image' | 'video' | 'file';
+  bytes: number;
+  /** `platform_rejected` = explicit refusal; `send_failed` = other API error at send; `unknown` = non-API throw. */
+  classification: 'platform_rejected' | 'send_failed' | 'unknown';
+  apiCode?: number;
+  diagnosticId?: string;
+  /** Task/run that produced the artifact, when the caller knew it. */
+  taskId?: string;
+  createdAt: string;
+  attempts: number;
+  status: 'pending' | 'delivered' | 'exhausted' | 'stale';
+  lastAttemptAt?: string;
+  lastError?: string;
+}
+
+/**
  * Channel interface.
  *
  * All communication channels must implement this interface.
@@ -384,6 +413,14 @@ export interface IChannel {
    * @returns Channel capabilities describing what features are supported
    */
   getCapabilities(): ChannelCapabilities;
+
+  /**
+   * Issue #5788 ②: query this channel's durable "completed, pending delivery"
+   * ledger, optionally narrowed to one peer. Only channels that keep such a
+   * ledger implement it; the REST/tool query surface treats its absence as
+   * "this channel has no pending-delivery view" rather than "nothing pending".
+   */
+  listPendingDeliveries?(peer?: string): Promise<ChannelPendingDelivery[]>;
 
   /**
    * Check if this channel owns (can handle) a given chatId.
