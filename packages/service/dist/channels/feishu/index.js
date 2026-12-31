@@ -9,6 +9,7 @@
 export { TriggerModeManager } from './passive-mode.js';
 // Mention Detection
 export { MentionDetector } from './mention-detector.js';
+export { recoverBotIdentity, BOT_IDENTITY_RECOVERY_DELAYS_MS, } from './bot-identity-recovery.js';
 // Welcome Handler
 export { WelcomeHandler } from './welcome-handler.js';
 // Message Handler

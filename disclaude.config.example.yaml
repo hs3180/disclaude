@@ -194,6 +194,10 @@ channels:
     enabled: false
     # Optional absolute path, same as login --state-dir; default ~/.disclaude/wechat
     # stateDir: /absolute/path/to/private/wechat-account
+    # #5804: an attachment and the same sender's text sent right after or before
+    # it (either order) are delivered as one turn. Milliseconds; 0 restores the
+    # separate turns. Default 12000.
+    # mergeWindowMs: 12000
     # Per-app default agent, below the chat's saved /agent use choice and
     # above the global default (#5476). Dynamic accounts may instead set it on
     # their channels.wechat:<registration-id> block.

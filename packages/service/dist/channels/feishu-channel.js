@@ -14,7 +14,7 @@ import * as path from 'node:path';
 import * as lark from '@larksuiteoapi/node-sdk';
 import { Config, WS_HEALTH, createLogger, BaseChannel, eventBus, DEFAULT_CHANNEL_CAPABILITIES, attachmentManager, } from "../../../core/dist/index.js";
 import { InteractionManager, createFeishuClient, } from '../platforms/feishu/index.js';
-import { TriggerModeManager, MentionDetector, WelcomeHandler, MessageHandler as FeishuMessageHandler, messageLogger, WsConnectionManager, } from './feishu/index.js';
+import { TriggerModeManager, MentionDetector, WelcomeHandler, MessageHandler as FeishuMessageHandler, messageLogger, WsConnectionManager, recoverBotIdentity, } from './feishu/index.js';
 import { VIDEO_EXTENSIONS, extractVideoCover } from '../utils/video-cover-extractor.js';
 import { IMAGE_EXTENSIONS, EXT_TO_FEISHU_FILE_TYPE, MAX_IMAGE_SIZE, MAX_FILE_SIZE, uploadImage, uploadFile, } from '../utils/feishu-upload.js';
 import { extractCardTextContent } from '../platforms/feishu/card-builders/card-text-extractor.js';
@@ -168,6 +168,8 @@ export class FeishuChannel extends BaseChannel {
     };
     /** WebSocket connection manager for health detection & auto-reconnect (Issue #1351) */
     wsConnectionManager;
+    /** In-flight bot/v3/info retry loop shared by concurrent triggers (Issue #5794). */
+    botIdentityRecovery;
     // Modular components
     triggerModeManager;
     mentionDetector;
@@ -334,6 +336,11 @@ export class FeishuChannel extends BaseChannel {
         // Set client on mention detector and fetch bot info
         this.mentionDetector.setClient(this.client);
         await this.mentionDetector.fetchBotInfo();
+        if (!this.mentionDetector.hasBotInfo()) {
+            // Issue #5794: a startup DNS failure must not leave the identity unloaded
+            // for the life of the process; the WebSocket-ready hook retries below.
+            logger.warn({ id: this.id }, 'Bot identity unavailable at start; will retry once the WebSocket is ready');
+        }
         // Initialize message handler
         this.feishuMessageHandler.initialize(this.client);
         const eventDispatcher = new lark.EventDispatcher({}).register({
@@ -439,6 +446,9 @@ export class FeishuChannel extends BaseChannel {
             logger.info({ attempt }, 'WebSocket reconnected successfully');
             // Flush offline message queue after reconnect
             void this.flushOfflineQueue();
+            // Issue #5794: the first handshake and every reconnect are the moments a
+            // DNS-starved startup can finally load the bot identity it missed.
+            void this.recoverBotIdentityIfNeeded('ws-ready');
         });
         this.wsConnectionManager.on('reconnectFailed', (totalAttempts) => {
             logger.error({ totalAttempts }, 'WebSocket reconnection failed after all attempts');
@@ -462,6 +472,44 @@ export class FeishuChannel extends BaseChannel {
         // Clean up old attachments to prevent memory leaks
         attachmentManager.cleanupOldAttachments();
         logger.info('FeishuChannel stopped');
+    }
+    /**
+     * Re-run the bot/v3/info lookup when the connection is usable but this
+     * channel still has no identity (Issue #5794). Concurrent triggers share one
+     * bounded retry loop; stopping the channel ends it. Never rejects.
+     */
+    recoverBotIdentityIfNeeded(trigger) {
+        if (this.botIdentityRecovery) {
+            return this.botIdentityRecovery;
+        }
+        if (!this.isRunning || this.mentionDetector.hasBotInfo()) {
+            return Promise.resolve();
+        }
+        const { id } = this;
+        logger.info({ id, trigger }, 'Bot identity missing after WebSocket ready; starting bounded recovery');
+        const run = async () => {
+            const result = await recoverBotIdentity({
+                attempt: async () => {
+                    await this.mentionDetector.fetchBotInfo();
+                    return this.mentionDetector.hasBotInfo();
+                },
+                isStopped: () => !this.isRunning,
+            });
+            if (result === 'recovered') {
+                logger.info({ id, trigger, result }, 'Bot identity recovered after WebSocket ready');
+            }
+            else {
+                logger.warn({ id, trigger, result }, 'Bot identity recovery ended without an identity');
+            }
+        };
+        this.botIdentityRecovery = run()
+            .catch((err) => {
+            logger.warn({ id, trigger, err }, 'Bot identity recovery failed');
+        })
+            .finally(() => {
+            this.botIdentityRecovery = undefined;
+        });
+        return this.botIdentityRecovery;
     }
     async doSendMessage(message) {
         try {

@@ -5,6 +5,22 @@ export function resolveCdpConfiguration(env: any): {
     endpoint: string;
     endpointSource: string;
 };
+/** Why the launcher run.sh execs is unusable; code null = healthy. `repairable` = safe to re-publish. */
+export function inspectBrowserLauncher(runtimePath: any): {
+    code: string;
+    detail: string;
+    path: string;
+    repairable: boolean;
+} | {
+    path: string;
+    code: null;
+    repairable: boolean;
+    detail: null;
+};
+/** Atomic, idempotent re-publish of the launcher; only after the owner is verified live. Throws when it cannot. */
+export function republishBrowserLauncher(runtimePath: any): string;
+/** Owner-side health check for /api/status: heals a removed launcher in place. */
+export function ensureBrowserLauncher(runtimePath: any): boolean;
 export function resolveBrowserUse(env: any, launcherDirectory: any): string;
 export function readBrowserRuntime(path: any): any;
 export function browserStatus(path: any): {
@@ -21,20 +37,20 @@ export function refreshBrowserRuntimeConnection({ env, fetchImpl, onEvent, toler
 }): Promise<any>;
 export function diagnoseBrowserRuntime(env?: NodeJS.ProcessEnv): {
     notes?: string[] | undefined;
+    lastError: string;
+    remedy: string;
+    endpoint: any;
+    endpointSource: string;
     available: boolean;
     state: string;
     runtimePath: string;
-    endpoint: string | null;
-    endpointSource: string;
-    lastError: string;
-    remedy: string;
 } | {
     notes?: string[] | undefined;
-    runtimePath: string;
-    endpoint: any;
-    endpointSource: string;
     lastError: null;
     remedy: null;
+    endpoint: any;
+    endpointSource: string;
+    runtimePath: string;
     lastDiagnostic?: any;
     state: string;
     pid: any;

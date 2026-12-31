@@ -18,6 +18,8 @@ const logger = createLogger('MentionDetector');
 export class MentionDetector {
     client;
     botInfo;
+    /** Shared in-flight lookup so concurrent callers issue a single request (Issue #5794). */
+    fetchInFlight;
     /**
      * Set the Lark client for API calls.
      */
@@ -25,17 +27,34 @@ export class MentionDetector {
         this.client = client;
     }
     /**
+     * True once bot/v3/info has resolved an identity. Callers use this to decide
+     * whether a later lookup is still needed (Issue #5794).
+     */
+    hasBotInfo() {
+        return this.botInfo !== undefined;
+    }
+    /**
      * Fetch bot's info from Feishu API.
      * This is used to correctly identify when the bot is mentioned.
+     * Concurrent calls share one request; the lookup never throws.
      */
     async fetchBotInfo() {
-        if (!this.client) {
+        const { client } = this;
+        if (!client) {
             logger.warn('Client not initialized, mention detection may be less accurate');
             return;
         }
+        if (!this.fetchInFlight) {
+            this.fetchInFlight = this.fetchBotInfoOnce(client).finally(() => {
+                this.fetchInFlight = undefined;
+            });
+        }
+        await this.fetchInFlight;
+    }
+    async fetchBotInfoOnce(client) {
         try {
             // Use bot info API to get bot's open_id and app_id
-            const response = await this.client.request({
+            const response = await client.request({
                 method: 'GET',
                 url: '/open-apis/bot/v3/info',
             });

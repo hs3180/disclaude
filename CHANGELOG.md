@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.37] - 2026-12-31
+
+### Fixed
+
+- WeChat iLink conversations are written to the shared chat log, so
+  `disclaude history query --chat <chatId>` no longer returns zero messages
+  for them (#5803; #5815). Incoming turns are persisted under
+  `<workspace>/chat/<date>/` with the routed chat id and outgoing text (per
+  4000-byte chunk) and CDN file sends are appended to the same file. Chat-log
+  write failures only log a warning; message delivery is unaffected.
+- Feishu: the bot identity is reloaded after a DNS-starved startup (#5794;
+  #5817). When `bot/v3/info` fails at startup, the identity is fetched again
+  when the WebSocket becomes ready (first handshake and every reconnect) with
+  bounded backoff (1/2/4/8/16 s); `stop()` ends the retries immediately. Once
+  loaded, group @-mention detection matches `open_id`/`app_id` exactly again.
+- WeChat: an attachment-available notification and the text that follows it
+  are merged into one turn (#5804; #5816). Per peer, a 12 s merge window
+  (`channels.wechat.mergeWindowMs`; `0` restores separate turns) holds the
+  first of the two until the other arrives and delivers a single turn with the
+  media body first and the text after; text that arrives while media is still
+  downloading is held without blocking the poll loop. Failure notices never
+  wait; `stop()` flushes held items.
+- Codex app-server: `thread/resume` timeouts are bounded (#5801; #5810). After
+  two consecutive `thread/resume` timeouts for the same session thread, further
+  messages fail fast (no 30 s wait, no app-server spawn) and ask the user to
+  send `/reset`; the first timeout already carries the hint. A successful resume
+  or `/reset` clears the counter. The version prefilled in feedback links is
+  read from the root `package.json` instead of the hard-coded `0.0.1`.
+- browser-use: a launcher removed by `/tmp` cleanup is re-published in place
+  (#5805; #5809). `disclaude browser status --json` and the service's
+  `browserIpc` status re-publish `bin/browser-use` once the runtime owner is
+  verified alive (reporting `available: true` with a note), or report
+  `available: false` with the actual remedy when re-publishing fails or the
+  launcher belongs to another installation; `skills/browser-use/scripts/run.sh`
+  re-publishes first and continues on success instead of failing every call.
+
 ## [0.6.36] - 2026-12-30
 
 ### Fixed

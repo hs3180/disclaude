@@ -117,6 +117,76 @@ function privateDirectory(path) {
         throw new Error(`Browser runtime directory must be private and owned: ${path}`);
     }
 }
+// #5805: the launcher is a deterministic shim the owner writes once at startup,
+// beside the manifest and (on macOS launchd) under /tmp. A tmp cleaner can remove
+// it while the manifest and owner lock stay valid; every skill invocation then
+// fails before its business script runs and no code path re-published it. Once
+// readBrowserRuntime has proven the owner live, re-publishing the same bytes in
+// place is safe: the write is atomic (temp + rename) and a foreign or relocated
+// launcher is reported and left alone.
+function launcherPath(runtimePath) { return join(dirname(runtimePath), 'bin', 'browser-use'); }
+function launcherClient() { return fileURLToPath(new URL('./client.mjs', import.meta.url)); }
+function launcherContent() {
+    const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
+    return `#!/bin/sh\n# disclaude-browser-launcher\nexec ${quote(process.execPath)} ${quote(launcherClient())} "$@"\n`;
+}
+/** Why the launcher run.sh execs is unusable; code null = healthy. `repairable` = safe to re-publish. */
+export function inspectBrowserLauncher(runtimePath) {
+    const path = launcherPath(runtimePath);
+    try {
+        accessSync(path, constants.X_OK);
+    }
+    catch (error) {
+        return { path, repairable: true, ...(error?.code === 'ENOENT'
+                ? { code: 'missing', detail: `coordinated browser launcher is missing at ${path}` }
+                : { code: 'not-executable', detail: `coordinated browser launcher at ${path} is not executable` }) };
+    }
+    let content;
+    try {
+        content = readFileSync(path, 'utf8');
+    }
+    catch {
+        return { path, code: 'unreadable', repairable: true, detail: `coordinated browser launcher at ${path} cannot be read` };
+    }
+    // Same client as this installation: the exact template or an older one.
+    if (content === launcherContent() || (content.includes('disclaude-browser-launcher') && content.includes(launcherClient()))) {
+        return { path, code: null, repairable: false, detail: null };
+    }
+    return { path, repairable: false, ...(content.includes('disclaude-browser-launcher')
+            ? { code: 'relocated', detail: `coordinated browser launcher at ${path} targets another Disclaude installation` }
+            : { code: 'foreign', detail: `coordinated browser launcher at ${path} is not a Disclaude launcher` }) };
+}
+/** Atomic, idempotent re-publish of the launcher; only after the owner is verified live. Throws when it cannot. */
+export function republishBrowserLauncher(runtimePath) {
+    const path = launcherPath(runtimePath);
+    privateDirectory(dirname(path));
+    const temporary = `${path}.${process.pid}.republish.tmp`;
+    try {
+        writeFileSync(temporary, launcherContent(), { flag: 'wx', mode: 0o700 });
+        renameSync(temporary, path);
+    }
+    finally {
+        rmSync(temporary, { force: true });
+    }
+    return path;
+}
+/** Owner-side health check for /api/status: heals a removed launcher in place. */
+export function ensureBrowserLauncher(runtimePath) {
+    const launcher = inspectBrowserLauncher(runtimePath);
+    if (!launcher.code) {
+        return true;
+    }
+    if (!launcher.repairable) {
+        return false;
+    }
+    try {
+        republishBrowserLauncher(runtimePath);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
 export function resolveBrowserUse(env, launcherDirectory) {
     for (const directory of (env.PATH || '').split(delimiter)) {
         if (!isAbsolute(directory) || directory === launcherDirectory)
@@ -291,6 +361,9 @@ function classifyRuntimeFailure(path, error) {
 // skill launcher failure path. Endpoint sources normalize to runtime.json
 // (live manifest), env (BU_CDP_URL), container (installed chromium-cdp.json)
 // or none; lastError keeps the real failure cause, never a bare ENOENT.
+// #5805: the diagnosis also covers bin/browser-use, the one artifact run.sh
+// needs that the manifest does not vouch for. A removed launcher is re-published
+// once the owner is verified live; anything else is reported as unavailable.
 export function diagnoseBrowserRuntime(env = process.env) {
     const runtimePath = env.DISCLAUDE_BROWSER_RUNTIME || resolveBrowserRuntimePath(env);
     const notes = [];
@@ -323,8 +396,27 @@ export function diagnoseBrowserRuntime(env = process.env) {
             lastError: [...parts, ...notes].join('; '), remedy, ...(notes.length ? { notes } : {}) };
     }
     const runtime = readBrowserRuntime(runtimePath);
-    return { available: true, ...status, runtimePath, endpoint: runtime.browserEnv.BU_CDP_URL || endpoint,
-        endpointSource: 'runtime.json', lastError: null, remedy: null, ...(notes.length ? { notes } : {}) };
+    const manifestEndpoint = { endpoint: runtime.browserEnv.BU_CDP_URL || endpoint, endpointSource: 'runtime.json' };
+    const launcher = inspectBrowserLauncher(runtimePath);
+    if (launcher.code && !launcher.repairable) {
+        return { available: false, state: 'unavailable', runtimePath, ...manifestEndpoint,
+            lastError: [launcher.detail, ...notes].join('; '),
+            remedy: `Remove or repair ${launcher.path}, then restart the Disclaude service to re-publish the launcher`,
+            ...(notes.length ? { notes } : {}) };
+    }
+    if (launcher.code) {
+        try {
+            republishBrowserLauncher(runtimePath);
+            notes.push(`${launcher.detail}; re-published in place`);
+        }
+        catch (error) {
+            return { available: false, state: 'unavailable', runtimePath, ...manifestEndpoint,
+                lastError: [`${launcher.detail}: re-publishing it failed (${error.message})`, ...notes].join('; '),
+                remedy: 'Restart the Disclaude service to re-publish the launcher', ...(notes.length ? { notes } : {}) };
+        }
+    }
+    return { available: true, ...status, runtimePath, ...manifestEndpoint,
+        lastError: null, remedy: null, ...(notes.length ? { notes } : {}) };
 }
 export async function prepareBrowserCommands({ env = process.env, fetchImpl = globalThis.fetch, onEvent = /** @type {(record: Record<string, unknown>) => void} */ (() => { }), } = {}) {
     const path = resolveBrowserRuntimePath(env);
@@ -376,10 +468,8 @@ export async function prepareBrowserCommands({ env = process.env, fetchImpl = gl
                 BU_NAME: `disclaude-${identity}`, BU_AUTOSPAWN: '0', BH_RUNTIME_DIR: directory, BH_TMP_DIR: directory,
                 BH_HOME: directory,
                 ANONYMIZED_TELEMETRY: 'false' } };
-        const launcher = join(bin, 'browser-use');
-        const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
-        const content = `#!/bin/sh\n# disclaude-browser-launcher\nexec ${quote(process.execPath)} ${quote(fileURLToPath(new URL('./client.mjs', import.meta.url)))} "$@"\n`;
-        writeFileSync(launcher, content, { mode: 0o700 });
+        const launcher = launcherPath(path);
+        writeFileSync(launcher, launcherContent(), { mode: 0o700 });
         const temporary = `${path}.${runtime.instance}.tmp`;
         try {
             writeFileSync(temporary, JSON.stringify(runtime), { flag: 'wx', mode: 0o600 });
@@ -391,8 +481,10 @@ export async function prepareBrowserCommands({ env = process.env, fetchImpl = gl
         onEvent({ type: 'browser-cli-selected', executable });
         let stopped = false;
         return { pid: process.pid,
+            // #5805: a removed launcher is re-published here (owner holds the lock)
+            // so /api/status both reflects and heals it; a foreign one stays unavailable.
             get unavailable() { try {
-                return browserStatus(path).state === 'interrupted';
+                return browserStatus(path).state === 'interrupted' || !ensureBrowserLauncher(path);
             }
             catch {
                 return true;

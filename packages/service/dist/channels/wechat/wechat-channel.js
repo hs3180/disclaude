@@ -23,6 +23,7 @@ import * as path from 'node:path';
 import { WeChatApiClient, WeChatApiError } from './api-client.js';
 import { WeChatAuth } from './auth.js';
 import { WeChatMessageListener } from './message-listener.js';
+import { messageLogger } from '../../utils/message-logger.js';
 import { WeChatStateStore } from './state-store.js';
 import { WeChatPeerIdentityStore, WECHAT_PEER_SHARED_SCOPE, markWeChatChannelServing, unmarkWeChatChannelServing } from './peer-identity.js';
 import { wechatChannelId, wechatPeer, lockWeChatIdentity } from './identity.js';
@@ -35,6 +36,8 @@ import { emptyWelcomeState, WeChatWelcome } from './welcome.js';
 const logger = createLogger('WeChatChannel');
 /** Default API base URL for WeChat ilink Bot API. */
 const DEFAULT_BASE_URL = 'https://ilinkai.weixin.qq.com';
+/** Default #5804 merge window (ms) between an attachment notification and the same peer's next text. */
+const DEFAULT_MERGE_WINDOW_MS = 12_000;
 /**
  * WeChat Channel.
  *
@@ -153,9 +156,20 @@ export class WeChatChannel extends BaseChannel {
             this.typing = new WeChatTypingController((peer, status) => typingClient.sendTyping({
                 to: peer, status, contextToken: this.contexts.get(peer),
             }), (peer, event, owners) => logger.debug({ channelId: this.id, peerHash: createHash('sha256').update(peer).digest('hex').slice(0, 12), event, owners }, 'WeChat typing lifecycle'));
+            // Issue #5803: iLink turns were never written to the shared chat log, so
+            // `history query` for a WeChat chat read an empty directory. The read side
+            // (WECHAT_WIRED_DESCRIPTOR getChatHistory) was already wired; only the
+            // writes were missing. Init is idempotent (feishu-channel.ts does the same).
+            try {
+                await messageLogger.init();
+            }
+            catch (err) {
+                logger.warn({ err: err instanceof Error ? err.message : String(err), channelId: this.id }, 'WeChat chat-log init failed; history will not be recorded');
+            }
             // Start message listener (Issue #1556 Phase 3.1)
             const processor = async (message) => {
                 if (!this.config.registrationId) {
+                    await this.logIncomingToHistory(message, message.chatId);
                     await this.emitMessage(message);
                     return;
                 }
@@ -164,15 +178,20 @@ export class WeChatChannel extends BaseChannel {
                 const continuation = await this.continuePeerIdentity(message.chatId);
                 const chatId = continuation?.chatId ?? `${this.id}:${message.chatId}`;
                 this.peerAliases.set(chatId, message.chatId);
-                await this.emitMessage({
+                const routed = {
                     ...message, chatId, messageId: `${this.id}:${message.messageId}`,
                     metadata: { ...message.metadata, channelId: this.id, registrationId: this.config.registrationId },
-                });
+                };
+                await this.logIncomingToHistory(routed, message.chatId);
+                await this.emitMessage(routed);
             };
             this.messageListener = new WeChatMessageListener(this.client, processor, {
                 state: session,
                 onContext: (peer, token) => { this.contexts.set(peer, token); this.welcome?.request(peer); },
                 resolveAttachment: (item, signal) => downloadWeChatMedia(item, path.join(this.config.stateDir ?? path.join(tmpdir(), 'disclaude-wechat', this.id), 'media'), signal),
+                // #5804: a screenshot and the short instruction sent right after it (or before it) reach the
+                // session as one turn in arrival order; `mergeWindowMs: 0` keeps the separate turns.
+                mergeWindowMs: this.config.mergeWindowMs ?? DEFAULT_MERGE_WINDOW_MS,
                 checkpoint: store && session ? async (state) => {
                     await store.saveSession({ ...state, botId: session.botId, contexts: Object.fromEntries(this.contexts) });
                 } : undefined,
@@ -343,6 +362,9 @@ export class WeChatChannel extends BaseChannel {
         if (message.type === 'done') {
             return;
         }
+        // Issue #5803: the chat log is keyed by the routed chatId the agent and
+        // `history query` use, not by the bare peer the API needs.
+        const routedChatId = message.chatId;
         message = { ...message, chatId: this.peerForChatId(message.chatId) };
         const contextToken = this.contexts.get(message.chatId);
         if (!contextToken) {
@@ -376,6 +398,7 @@ export class WeChatChannel extends BaseChannel {
                 for (const content of chunks) {
                     messageId = await this.client.sendText({ to: message.chatId, content, contextToken });
                     sent++;
+                    this.logOutgoingToHistory(messageId, routedChatId, content, 'text');
                 }
             }
             catch (error) {
@@ -389,7 +412,9 @@ export class WeChatChannel extends BaseChannel {
         // File sending via CDN upload (Issue #1556 Phase 3.2)
         if (message.type === 'file' && message.filePath) {
             try {
-                return await this.sendViaCdn(message);
+                const sentId = await this.sendViaCdn(message);
+                this.logOutgoingToHistory(sentId, routedChatId, `[file sent] → ${message.filePath}`, 'file');
+                return sentId;
             }
             catch (error) {
                 throw this.describeDeliveryFailure(error);
@@ -397,6 +422,33 @@ export class WeChatChannel extends BaseChannel {
         }
         // Unsupported message types
         throw new Error(`Unsupported or empty WeChat message: ${message.type}`);
+    }
+    /**
+     * Issue #5803: write an iLink turn to the shared chat log (`<workspace>/chat/<date>/<chatId>.md`,
+     * same contract as the Feishu handler) so `history query` sees it. Logging is
+     * best-effort: a failed write must never drop or fail the user's turn.
+     * `sender` is the bare peer; `message.chatId` is the routed id the agent sees.
+     */
+    async logIncomingToHistory(message, sender) {
+        try {
+            await messageLogger.logIncomingMessage(message.messageId, sender || 'unknown', message.chatId, message.content, message.messageType, message.timestamp);
+        }
+        catch (err) {
+            logger.warn({ err: err instanceof Error ? err.message : String(err), chatId: message.chatId }, 'WeChat incoming message not written to chat log');
+        }
+    }
+    /**
+     * Issue #5803: fire-and-forget outgoing log entry (feishu-channel.ts does the
+     * same), keyed by the routed chatId and the routed message id (T-106 registry
+     * convention). Never blocks or fails the send.
+     */
+    logOutgoingToHistory(messageId, chatId, content, messageType) {
+        if (!messageId) {
+            return;
+        }
+        messageLogger.logOutgoingMessage(messageId, chatId, content, messageType, undefined, `${this.id}:${messageId}`).catch((err) => {
+            logger.warn({ err: err instanceof Error ? err.message : String(err), chatId }, 'WeChat outgoing message not written to chat log');
+        });
     }
     /**
      * Frame a failed send in operator terms (#5478): what is known, what it is
