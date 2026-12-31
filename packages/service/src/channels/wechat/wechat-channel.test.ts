@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { WeChatChannel } from './wechat-channel.js';
+import { WeChatMessageListener, type MessageProcessor } from './message-listener.js';
 import { WeChatApiError } from './api-client.js';
 
 // Mock the API client
@@ -86,6 +87,25 @@ vi.mock('./message-listener.js', () => ({
     applyAuthProbe = vi.fn();
   }),
   MessageProcessor: undefined,
+}));
+
+// Issue #5803: chat-log writes go through spies (same pattern as
+// feishu/message-handler.test.ts) so no real <workspace>/chat file is touched.
+const mockChatLog = vi.hoisted(() => ({
+  init: vi.fn().mockResolvedValue(undefined),
+  logIncomingMessage: vi.fn().mockResolvedValue(undefined),
+  logOutgoingMessage: vi.fn().mockResolvedValue(undefined),
+}));
+vi.mock('../../utils/message-logger.js', () => ({
+  messageLogger: {
+    init: mockChatLog.init,
+    logIncomingMessage: mockChatLog.logIncomingMessage,
+    logOutgoingMessage: mockChatLog.logOutgoingMessage,
+    isMessageProcessed: () => false,
+    claimMessage: () => true,
+    releaseMessage: () => undefined,
+    isSelfSentMessage: () => false,
+  },
 }));
 
 function readyChannel(): WeChatChannel {
@@ -198,6 +218,34 @@ describe('WeChatChannel', () => {
         content: 'Hello WeChat!',
         contextToken: 'ctx-chat',
       });
+    });
+
+    // Issue #5803: outgoing iLink turns must land in the shared chat log, keyed by
+    // the routed chatId (not the bare peer) so `history query` can read them back.
+    it('logs each sent text part to the chat log under the routed chatId (#5803)', async () => {
+      const channel = readyChannel();
+      (channel as any).client = { sendText: mockSendText.mockResolvedValueOnce('wx-mid-1'), hasToken: mockHasToken };
+
+      await (channel as any).doSendMessage({ chatId: 'chat-1', type: 'text', text: 'Hello WeChat!' });
+
+      expect(mockChatLog.logOutgoingMessage).toHaveBeenCalledTimes(1);
+      expect(mockChatLog.logOutgoingMessage).toHaveBeenCalledWith('wx-mid-1', 'chat-1', 'Hello WeChat!', 'text', undefined, `${channel.id}:wx-mid-1`);
+    });
+
+    it('logs one chat-log entry per 4000-byte text part (#5803)', async () => {
+      const channel = readyChannel();
+      mockSendText.mockResolvedValueOnce('wx-mid-1').mockResolvedValueOnce('wx-mid-2');
+      (channel as any).client = { sendText: mockSendText, hasToken: mockHasToken };
+      // 2000 CJK code points = 6000 bytes → two parts under the local 4000-byte policy.
+      const text = '中'.repeat(2000);
+
+      await (channel as any).doSendMessage({ chatId: 'chat-1', type: 'text', text });
+
+      expect(mockSendText).toHaveBeenCalledTimes(2);
+      expect(mockChatLog.logOutgoingMessage).toHaveBeenCalledTimes(2);
+      expect(mockChatLog.logOutgoingMessage.mock.calls.map((call: unknown[]) => [call[0], call[1], (call[2] as string).length])).toEqual([
+        ['wx-mid-1', 'chat-1', 1333], ['wx-mid-2', 'chat-1', 667],
+      ]);
     });
 
     it('uses the saved context token instead of a generic parent message ID', async () => {
@@ -376,6 +424,41 @@ describe('WeChatChannel', () => {
 
       expect(mockListener.stop).toHaveBeenCalledTimes(1);
       expect((channel as any).messageListener).toBeUndefined();
+    });
+  });
+
+  // Issue #5803: the processor built in start() must write iLink turns to the
+  // shared chat log (the read side was already wired in WECHAT_WIRED_DESCRIPTOR).
+  describe('chat log wiring (Issue #5803)', () => {
+    async function startAndCaptureProcessor(config: Record<string, unknown>): Promise<{ channel: WeChatChannel; processor: MessageProcessor }> {
+      const channel = new WeChatChannel(config as any);
+      await channel.start();
+      const { calls } = vi.mocked(WeChatMessageListener).mock;
+      return { channel, processor: calls[calls.length - 1][1] as MessageProcessor };
+    }
+
+    it('inits the message logger and logs an incoming turn for a token-only account', async () => {
+      const { channel, processor } = await startAndCaptureProcessor({ token: 'test-token' });
+      try {
+        await processor({ messageId: 'wx-in-1', chatId: 'peer@im.wechat', userId: 'peer@im.wechat', content: '你好', messageType: 'text', timestamp: 1700000000000 });
+        expect(mockChatLog.init).toHaveBeenCalled();
+        expect(mockChatLog.logIncomingMessage).toHaveBeenCalledWith('wx-in-1', 'peer@im.wechat', 'peer@im.wechat', '你好', 'text', 1700000000000);
+      } finally { await channel.stop(); }
+    });
+
+    it('logs a registered account under the routed chatId/messageId the agent sees (#5803, #5600)', async () => {
+      const { WeChatStateStore } = await import('./state-store.js');
+      const root = mkdtempSync(join(tmpdir(), 'wechat-chatlog-'));
+      const accountDir = join(root, 'accounts', '22222222-2222-4222-8222-222222222222');
+      // A registered account starts from its saved login (same fixture as peer-identity.test.ts).
+      const stateStore = new WeChatStateStore(accountDir);
+      await stateStore.saveCredentials({ token: 'tok', botId: 'bot-1', userId: 'operator-1', baseUrl: 'https://ilinkai.weixin.qq.com', savedAt: new Date().toISOString() });
+      await stateStore.saveSession({ botId: 'bot-1', cursor: '', seenMessageIds: [], contexts: { 'peer@im.wechat': 'ctx-1' } });
+      const { channel, processor } = await startAndCaptureProcessor({ registrationId: '22222222-2222-4222-8222-222222222222', stateDir: accountDir });
+      try {
+        await processor({ messageId: 'wx-in-2', chatId: 'peer@im.wechat', userId: 'peer@im.wechat', content: '在吗', messageType: 'text', timestamp: 1 });
+        expect(mockChatLog.logIncomingMessage).toHaveBeenCalledWith(`${channel.id}:wx-in-2`, 'peer@im.wechat', `${channel.id}:peer@im.wechat`, '在吗', 'text', 1);
+      } finally { await channel.stop(); rmSync(root, { recursive: true, force: true }); }
     });
   });
 

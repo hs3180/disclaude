@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { accessSync, closeSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
@@ -477,5 +477,57 @@ describe('browser runtime diagnosis (#5601)', () => {
         if (value === undefined) { delete process.env[key]; } else { process.env[key] = value; }
       }
     }
+  });
+});
+
+describe('launcher re-publish while the owner is live (#5805)', () => {
+  it('diagnoses a removed launcher, re-publishes it in place and reports idle', async () => {
+    const f = await fixture();
+    const launcher = join(dirname(f.path), 'bin', 'browser-use');
+    rmSync(launcher);
+    const diagnosis = diagnoseBrowserRuntime(f.env);
+    expect(diagnosis.available).toBe(true);
+    expect(diagnosis.state).toBe('idle');
+    expect(diagnosis.lastError).toBeNull();
+    expect(diagnosis.remedy).toBeNull();
+    expect(diagnosis.notes).toEqual([expect.stringMatching(/launcher is missing at .+bin\/browser-use; re-published in place$/)]);
+    expect(readFileSync(launcher, 'utf8')).toContain('disclaude-browser-launcher');
+    expect(statSync(launcher).mode & 0o777).toBe(0o700);
+    expect((await f.run({ stdout: 'healed' }).result).stdout).toBe('healed');
+    // Healthy again: the next diagnosis carries no note.
+    expect(diagnoseBrowserRuntime(f.env).notes).toBeUndefined();
+  });
+
+  it('reflects a launcher it cannot re-publish as unavailable, then heals once it can', async () => {
+    const f = await fixture();
+    const launcher = join(dirname(f.path), 'bin', 'browser-use');
+    rmSync(launcher);
+    mkdirSync(launcher); // rename over a directory cannot replace it
+    const blocked = diagnoseBrowserRuntime(f.env);
+    expect(blocked.available).toBe(false);
+    expect(blocked.state).toBe('unavailable');
+    expect(blocked.lastError).toMatch(/re-publishing it failed/);
+    expect(blocked.remedy).toMatch(/Restart the Disclaude service/);
+    expect(f.service.unavailable).toBe(true); // /api/status.browserIc follows
+    rmdirSync(launcher);
+    expect(f.service.unavailable).toBe(false);
+    expect(readFileSync(launcher, 'utf8')).toContain('disclaude-browser-launcher');
+  });
+
+  it('reports a foreign or relocated launcher without overwriting it', async () => {
+    const f = await fixture();
+    const launcher = join(dirname(f.path), 'bin', 'browser-use');
+    writeFileSync(launcher, '#!/bin/sh\necho upstream\n', { mode: 0o700 });
+    const foreign = diagnoseBrowserRuntime(f.env);
+    expect(foreign.available).toBe(false);
+    expect(foreign.lastError).toMatch(/is not a Disclaude launcher/);
+    expect(foreign.remedy).toMatch(/Remove or repair .+bin\/browser-use/);
+    expect(readFileSync(launcher, 'utf8')).toBe('#!/bin/sh\necho upstream\n');
+    expect(f.service.unavailable).toBe(true);
+    writeFileSync(launcher, `#!/bin/sh\n# disclaude-browser-launcher\nexec '${process.execPath}' '/elsewhere/client.mjs' "$@"\n`, { mode: 0o700 });
+    const relocated = diagnoseBrowserRuntime(f.env);
+    expect(relocated.available).toBe(false);
+    expect(relocated.lastError).toMatch(/targets another Disclaude installation/);
+    expect(readFileSync(launcher, 'utf8')).toContain('/elsewhere/client.mjs');
   });
 });

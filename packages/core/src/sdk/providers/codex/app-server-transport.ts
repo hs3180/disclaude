@@ -92,6 +92,33 @@ export class CodexAppServerRequestTimeoutError extends Error {
 }
 
 /**
+ * #5801: consecutive `thread/resume` timeouts that make the provider stop
+ * resuming the same thread for this process (see CODEX_RESUME_TIMEOUT_CAP).
+ * The message is user-facing: it names the recovery action (/reset) so a dead
+ * thread costs no further 30s wait per message.
+ */
+export class CodexThreadResumeAbandonedError extends Error {
+  constructor(
+    readonly threadId: string,
+    readonly timeouts: number,
+    readonly timeoutMs = 30_000,
+  ) {
+    super(
+      `codex app-server thread/resume abandoned: thread ${threadId} timed out ${timeouts} times in a row ` +
+      `(${timeoutMs}ms each); this message was NOT sent and the thread is no longer resumed automatically. ` +
+      '该会话的 Codex 旧线程无法恢复，已停止自动重试；请发送 /reset 新建会话后重发。',
+    );
+    this.name = 'CodexThreadResumeAbandonedError';
+  }
+}
+
+/** #5801: user-facing hint appended to a resume timeout; at the cap the thread is no longer resumed. */
+export function codexThreadResumeTimeoutHint(timeouts: number, cap: number): string {
+  const recovery = timeouts >= cap ? '；该线程已不再自动恢复，请发送 /reset 新建会话后重发。' : '；若再次超时，请发送 /reset 新建会话后重发。';
+  return `该会话的 Codex 旧线程恢复超时（第 ${timeouts}/${cap} 次）${recovery}`;
+}
+
+/**
  * Experimental persistent stdio transport for the Codex app-server protocol.
  * CodexAgentProvider selects it only when explicitly configured; `codex exec`
  * remains the compatibility default. Native skill-directory registration and
