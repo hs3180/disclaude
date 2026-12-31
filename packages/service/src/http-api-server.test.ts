@@ -20,7 +20,7 @@ import { HttpApiServer, type StatusResponse, type PushResponse } from './http-ap
 import { AgentTaskEntryError, type AgentTaskEntryErrorCode } from './agents/agent-task-entry.js';
 import { TaskQuestionRequestError } from './goals/task-question-rest.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { TopicGroupMessageEvent } from '@disclaude/core';
+import { AppError, ErrorCategory, ErrorSeverity, type TopicGroupMessageEvent } from '@disclaude/core';
 
 /** Options for building a mock request. */
 interface MockRequestOptions {
@@ -481,6 +481,59 @@ describe('HttpApiServer', () => {
       });
       expect(statusCode).toBe(500);
       expect(JSON.parse(body).message).toContain('file not found');
+    });
+
+    // Issue #5788 ①: a channel that rejects an oversize attachment LOCALLY
+    // (before any platform call) must surface as a structured 413 carrying the
+    // published ceiling — not as a generic 500 the caller would retry.
+    it('should return 413 with the published limit when the channel rejects an oversize attachment (#5788)', async () => {
+      const limitBytes = 20 * 1024 * 1024;
+      server.setUploadFileHandler(vi.fn().mockRejectedValue(new AppError(
+        'WeChat file exceeds the 20 MiB (20971520 bytes) attachment limit',
+        ErrorCategory.VALIDATION,
+        ErrorSeverity.WARN,
+        {
+          userMessage: `附件超过微信 20 MiB 上限(${limitBytes + 1} 字节),未发送`,
+          context: { code: 'attachment_too_large', limitBytes, actualBytes: limitBytes + 1, channel: 'wechat' },
+        },
+      )));
+
+      const { statusCode, body } = await dispatch(server, {
+        method: 'POST',
+        url: '/api/upload-file',
+        headers: { 'content-type': 'application/json' },
+        body: validBody,
+      });
+
+      expect(statusCode).toBe(413);
+      const data = JSON.parse(body) as {
+        ok: boolean;
+        code: string;
+        message: string;
+        userMessage?: string;
+        limitBytes: number;
+        actualBytes: number;
+        channel: string;
+      };
+      expect(data.ok).toBe(false);
+      expect(data.code).toBe('attachment_too_large');
+      expect(data.message).toContain('20 MiB');
+      expect(data.userMessage).toContain('20 MiB');
+      expect(data.limitBytes).toBe(limitBytes);
+      expect(data.actualBytes).toBe(limitBytes + 1);
+      expect(data.channel).toBe('wechat');
+    });
+
+    it('should keep 500 for AppErrors that are not the attachment ceiling (#5788)', async () => {
+      server.setUploadFileHandler(vi.fn().mockRejectedValue(new AppError('cdn unreachable', ErrorCategory.UNKNOWN)));
+      const { statusCode, body } = await dispatch(server, {
+        method: 'POST',
+        url: '/api/upload-file',
+        headers: { 'content-type': 'application/json' },
+        body: validBody,
+      });
+      expect(statusCode).toBe(500);
+      expect(JSON.parse(body).message).toContain('cdn unreachable');
     });
 
     it('should include messageId in the response when the handler confirms delivery (#5630)', async () => {

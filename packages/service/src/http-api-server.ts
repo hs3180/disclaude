@@ -32,7 +32,7 @@ import { isTaskQuestionAskRequest, TaskQuestionRequestError, type TaskQuestionHo
 
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { createLogger, type TopicGroupMessageEvent, type FeishuCard, type ChannelCapabilities, type ChannelStatus } from '@disclaude/core';
+import { AppError, createLogger, type TopicGroupMessageEvent, type FeishuCard, type ChannelCapabilities, type ChannelStatus } from '@disclaude/core';
 import { SERVICE_VERSION } from './version.js';
 import type { DeliveryHealth } from './health-types.js';
 import type { WeChatRegistrationHealth } from './channels/wechat/runtime.js';
@@ -1346,6 +1346,28 @@ export class HttpApiServer {
       );
       this.sendJson(res, 200, { ok: true, ...result });
     } catch (err) {
+      // Issue #5788 ①: a channel's LOCAL attachment-ceiling rejection is a
+      // structured 4xx (413), not a 500. The file never reached the platform,
+      // so the caller gets the published limit and the actual size and can
+      // tell the user "too large" instead of retrying a "server failure".
+      if (err instanceof AppError && err.context?.code === 'attachment_too_large') {
+        const { limitBytes, actualBytes, channel } = err.context as {
+          limitBytes?: number;
+          actualBytes?: number;
+          channel?: string;
+        };
+        logger.warn({ chatId: raw.chatId, limitBytes, actualBytes, channel }, 'uploadFile rejected: attachment too large');
+        this.sendJson(res, 413, {
+          ok: false,
+          code: 'attachment_too_large',
+          message: err.message,
+          userMessage: err.userMessage,
+          limitBytes,
+          actualBytes,
+          channel,
+        });
+        return;
+      }
       logger.error({ err, chatId: raw.chatId }, 'uploadFile handler error');
       const msg = err instanceof Error ? err.message : 'uploadFile failed';
       this.sendJson(res, 500, { ok: false, message: msg });
