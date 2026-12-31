@@ -114,6 +114,14 @@ export interface OutgoingMessage {
    */
   mentions?: Array<{ openId: string; name?: string }>;
 
+  /**
+   * Task/run that produced this message (#5788). Informational for delivery:
+   * lets a channel bind a refused attachment's "completed, pending delivery"
+   * record to the task that generated it, so a later query can name the run
+   * that owes the peer an artifact.
+   */
+  taskId?: string;
+
   /** Task success status (for type 'done') */
   success?: boolean;
 

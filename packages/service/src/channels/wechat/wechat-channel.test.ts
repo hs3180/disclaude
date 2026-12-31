@@ -733,11 +733,14 @@ describe('completed-pending-delivery ledger (Issue #5788 / T-140)', () => {
     const refuse = () => new WeChatApiError(-2, { errmsg: 'prepare failed', diagnosticId: 'diag-7' });
     (channel as any).client = refusedClient(vi.fn().mockRejectedValue(refuse()), vi.fn().mockRejectedValue(refuse()));
     // Progress and heartbeat text refused (-2), then the artifact refused — same turn.
-    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'text', text: 'progress: rendering 60%' })).rejects.toThrow('NOT sent');
-    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'text', text: 'heartbeat: still working on the video' })).rejects.toThrow('NOT sent');
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'text', text: 'progress: rendering 60%', taskId: 'run-42' })).rejects.toThrow('NOT sent');
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'text', text: 'heartbeat: still working on the video', taskId: 'run-42' })).rejects.toThrow('NOT sent');
     const file = writeTmp('summary.mp4', 'fake-mp4-body');
     await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: file })).rejects.toThrow('NOT sent');
-    expect((await channel.listPendingDeliveries('user-123'))[0].progressSummary).toEqual({ missed: 2, last: 'heartbeat: still working on the video' });
+    const [entry] = await channel.listPendingDeliveries('user-123');
+    expect(entry.progressSummary).toEqual({ missed: 2, last: 'heartbeat: still working on the video' });
+    // ② task binding: the artifact was sent without its own task, so the entry names the run whose progress the peer missed.
+    expect(entry.taskId).toBe('run-42');
     // New peer message → re-send → exactly ONE summary naming the file and the missed progress.
     const client = { ...refusedClient(vi.fn().mockResolvedValue('re-1')) };
     (channel as any).client = client;
@@ -753,6 +756,21 @@ describe('completed-pending-delivery ledger (Issue #5788 / T-140)', () => {
     const again = writeTmp('again.mp4', 'fake-mp4-body-2');
     await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: again })).rejects.toThrow('NOT sent');
     expect((await channel.listPendingDeliveries('user-123'))[0].progressSummary).toBeUndefined();
+  });
+
+  it('a refused attachment is bound to its task — the attachment\'s own when stated, else nothing is invented (#5788 ②)', async () => {
+    const channel = readyWithState();
+    (channel as any).client = refusedClient();
+    const stated = writeTmp('stated.mp4', 'fake-mp4-body');
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: stated, taskId: 'run-7' })).rejects.toThrow('NOT sent');
+    const bare = writeTmp('bare.mp4', 'fake-mp4-body');
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: bare })).rejects.toThrow('NOT sent');
+    // Newest entry first; the second send named no task and invented none.
+    const pending = await channel.listPendingDeliveries('user-123');
+    expect(pending.map((e: any) => e.taskId)).toEqual(['run-7', undefined]);
+    // The binding survives the restart path (ledger round-trip).
+    const restarted = readyWithState();
+    expect((await restarted.listPendingDeliveries('user-123')).map((e: any) => e.taskId)).toEqual(['run-7', undefined]);
   });
 
   it('a successful text delivery clears the missed-progress tally; two re-sent files share ONE summary that also states what expired', async () => {

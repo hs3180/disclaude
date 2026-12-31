@@ -155,6 +155,7 @@ vi.mock('../services/debug-group-service.js', () => ({
 }));
 
 import { ChatAgent, HEARTBEAT_TIMER_SILENCE_MS, PROGRESS_HEARTBEAT_TICK_MS } from './chat-agent.js';
+import { currentDeliveryTaskId } from './delivery-task-context.js';
 import { createChannelCallbacksFactory, createDefaultMessageHandler } from '../utils/channel-handlers.js';
 import { registerFeishuInputSource, readVerifiedInputSource } from './input-provenance.js';
 import { readActiveVerifiedTurn } from './verified-turn.js';
@@ -8689,6 +8690,30 @@ describe('Issue #5719 (T-102): timer-backstop heartbeat and accounted progress d
       cleanup(agent);
       await vi.runOnlyPendingTimersAsync();
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('user-visible delivery names its task (#5788 ②)', () => {
+  it('enters the delivering run as delivery task scope around the send and leaves it afterwards', async () => {
+    const callbacks = createMockCallbacks();
+    const seenInSend: Array<string | undefined> = [];
+    callbacks.sendMessage.mockImplementation(() => { seenInSend.push(currentDeliveryTaskId()); return Promise.resolve(); });
+    const agent = new ChatAgent({ chatId: 'task-scope', callbacks, apiKey: 'key', model: 'model' });
+    try {
+      (agent as any).activeLifecycleContext = { traceId: 'task-scope:m-1', runId: 'run-42', sourceMessageId: 'm-1' };
+      expect(await (agent as any).deliverUserVisible('task-scope', 'final reply')).toBe(true);
+      expect(seenInSend).toEqual(['run-42']);
+      // Scope is the send's async chain only — the next tick sees no task.
+      await new Promise(resolve => setImmediate(resolve));
+      expect(currentDeliveryTaskId()).toBeUndefined();
+      // A send outside any run context still carries a (generated) task id, never undefined.
+      (agent as any).activeLifecycleContext = undefined;
+      expect(await (agent as any).deliverUserVisible('task-scope', 'orphan reply')).toBe(true);
+      expect(seenInSend[1]).toMatch(/^[0-9a-f-]{36}$/);
+    } finally {
+      agent.reset();
+      ChatAgent.prototype.dispose.call(agent);
     }
   });
 });

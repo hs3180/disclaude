@@ -77,7 +77,7 @@ export class WeChatChannel extends BaseChannel<WeChatChannelConfig> {
    * in the same turn, so the re-send can state ONE merged summary instead of
    * replaying stale progress one by one.
    */
-  private undeliveredProgress = new Map<string, { missed: number; last?: string }>();
+  private undeliveredProgress = new Map<string, { missed: number; last?: string; taskId?: string }>();
   private releaseAccount?: () => Promise<void>;
   private releaseIdentity?: () => Promise<void>;
   private typing?: WeChatTypingController;
@@ -377,7 +377,7 @@ export class WeChatChannel extends BaseChannel<WeChatChannelConfig> {
       } catch (error) {
         // #5788: the refused parts stay a count + last line, so a later re-send can
         // state one merged summary; the lines themselves are never replayed.
-        this.noteUndeliveredProgress(message.chatId, chunks.slice(sent));
+        this.noteUndeliveredProgress(message.chatId, chunks.slice(sent), message.taskId);
         if (sent) { throw new Error(`WeChat delivery failed after ${sent}/${chunks.length} text parts; delivery is partial, verify before retrying`, { cause: error }); }
         throw this.describeDeliveryFailure(error);
       }
@@ -593,7 +593,7 @@ export class WeChatChannel extends BaseChannel<WeChatChannelConfig> {
       // platform ever saw, and an expired login must not queue re-sends.
       if (failedStage === 'send_result' && !(error instanceof WeChatApiError && error.authExpired)) {
         try {
-          await this.recordPendingDelivery(message.chatId, { filePath, fileName, kind, fileData, error });
+          await this.recordPendingDelivery(message.chatId, { filePath, fileName, kind, fileData, error, taskId: message.taskId });
         } catch (ledgerError) {
           logger.warn({ ...base, stage: 'pending_delivery_record', outcome: 'failed',
             errorClass: ledgerError instanceof Error ? ledgerError.constructor.name : typeof ledgerError },
@@ -617,26 +617,33 @@ export class WeChatChannel extends BaseChannel<WeChatChannelConfig> {
 
   /**
    * #5788: tally the text parts the platform refused for a peer since its last
-   * successful delivery (count + last line, bounded map). Consumed by
-   * recordPendingDelivery; never replayed.
+   * successful delivery (count + last line + the task that emitted them,
+   * bounded map). Consumed by recordPendingDelivery; never replayed.
    */
-  private noteUndeliveredProgress(peer: string, missed: string[]): void {
+  private noteUndeliveredProgress(peer: string, missed: string[], taskId?: string): void {
     if (!missed.length) { return; }
     const prior = this.undeliveredProgress.get(peer);
     if (!prior && this.undeliveredProgress.size >= 64) {
       this.undeliveredProgress.delete(this.undeliveredProgress.keys().next().value as string);
     }
-    this.undeliveredProgress.set(peer, { missed: (prior?.missed ?? 0) + missed.length, last: missed[missed.length - 1].slice(0, 160) });
+    this.undeliveredProgress.set(peer, {
+      missed: (prior?.missed ?? 0) + missed.length, last: missed[missed.length - 1].slice(0, 160),
+      ...(taskId ? { taskId } : (prior?.taskId ? { taskId: prior.taskId } : {})),
+    });
   }
 
   private async recordPendingDelivery(peer: string, artifact: {
-    filePath: string; fileName: string; kind: 'image' | 'video' | 'file'; fileData: Buffer; error: unknown;
+    filePath: string; fileName: string; kind: 'image' | 'video' | 'file'; fileData: Buffer; error: unknown; taskId?: string;
   }): Promise<WeChatPendingDelivery> {
     const api = artifact.error instanceof WeChatApiError ? artifact.error : undefined;
     // The progress the peer missed in this turn travels with the entry, so the
     // re-send can state it as ONE summary instead of replaying it.
     const progressSummary = this.undeliveredProgress.get(peer);
     this.undeliveredProgress.delete(peer);
+    // "Task binding": the entry names the run that produced the artifact — the
+    // attachment's own task when the sender stated one, else the run whose
+    // progress this peer missed in the same turn.
+    const taskId = artifact.taskId ?? progressSummary?.taskId;
     const entry = await this.pendingStore().record({
       peer,
       filePath: artifact.filePath,
@@ -647,11 +654,12 @@ export class WeChatChannel extends BaseChannel<WeChatChannelConfig> {
       classification: api ? (api.code === -2 ? 'platform_rejected' : 'send_failed') : 'unknown',
       ...(api && typeof api.code === 'number' ? { apiCode: api.code } : {}),
       ...(api?.detail?.diagnosticId ? { diagnosticId: api.detail.diagnosticId } : {}),
+      ...(taskId ? { taskId } : {}),
       ...(progressSummary ? { progressSummary } : {}),
     });
     logger.info({ event: 'attachment_resend', peerHash: createHash('sha256').update(peer).digest('hex').slice(0, 12),
       stage: 'pending_recorded', outcome: 'recorded', fileName: artifact.fileName, kind: artifact.kind,
-      classification: entry.classification, apiCode: entry.apiCode, diagnosticId: entry.diagnosticId },
+      classification: entry.classification, apiCode: entry.apiCode, diagnosticId: entry.diagnosticId, taskId: entry.taskId },
       'WeChat attachment recorded as completed-pending-delivery; a new peer message will re-send it once');
     return entry;
   }
