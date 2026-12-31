@@ -22,6 +22,18 @@ export type WeChatPendingDeliveryKind = 'image' | 'video' | 'file';
 export type WeChatPendingDeliveryClassification = 'platform_rejected' | 'send_failed' | 'unknown';
 export type WeChatPendingDeliveryStatus = 'pending' | 'delivered' | 'exhausted' | 'stale';
 
+/**
+ * #5788: progress/heartbeat text the platform refused for this peer before the
+ * attachment was refused. It is kept ONLY to be merged into the one status
+ * summary sent after a successful re-send — never replayed one by one.
+ */
+export interface WeChatPendingProgressSummary {
+  /** Refused text parts since the last successful delivery to this peer. */
+  missed: number;
+  /** Last refused line, truncated; the newest "where the task got to". */
+  last?: string;
+}
+
 export interface WeChatPendingDelivery {
   id: string;
   /** Raw peer id — stored only in this account's owner-only state dir, like reply contexts. */
@@ -36,6 +48,7 @@ export interface WeChatPendingDelivery {
   diagnosticId?: string;
   /** Task/run that produced the artifact, when the caller knows it. */
   taskId?: string;
+  progressSummary?: WeChatPendingProgressSummary;
   createdAt: string;
   /** Bounded re-send: a new peer message attempts each entry at most once. */
   attempts: number;
@@ -45,15 +58,38 @@ export interface WeChatPendingDelivery {
 }
 
 export type WeChatPendingDeliveryInput = Pick<WeChatPendingDelivery, 'peer' | 'filePath' | 'sha256' | 'fileName' | 'kind' | 'bytes' | 'classification'>
-  & Pick<WeChatPendingDelivery, 'apiCode' | 'diagnosticId' | 'taskId'>;
+  & Pick<WeChatPendingDelivery, 'apiCode' | 'diagnosticId' | 'taskId' | 'progressSummary'>;
 
 export function sha256File(data: Buffer): string {
   return createHash('sha256').update(data).digest('hex');
 }
 
+/**
+ * #5788: the ONE status summary sent after a re-send trigger. Stale progress is
+ * a count + last line here, never replayed one by one; entries that could not
+ * be re-sent in this trigger are stated so the peer is not left guessing.
+ */
+export function buildPendingDeliverySummary(delivered: readonly string[], missed: number, lastMissed: string | undefined,
+  expired: { stale: number; exhausted: number }): string {
+  const parts = [`Earlier attachment now delivered: ${delivered.join(', ')}`];
+  if (missed > 0) {
+    parts.push(`${missed} earlier progress update${missed === 1 ? '' : 's'} for this task could not be delivered${lastMissed ? `; the last was: ${lastMissed}` : ''}`);
+  }
+  if (expired.stale > 0) { parts.push(`${expired.stale} earlier attachment${expired.stale === 1 ? '' : 's'} could not be re-sent (missing or changed since refusal)`); }
+  if (expired.exhausted > 0) { parts.push(`${expired.exhausted} earlier attachment${expired.exhausted === 1 ? '' : 's'} failed again and will not be retried automatically`); }
+  return parts.join('. ');
+}
+
 const KINDS: ReadonlySet<string> = new Set(['image', 'video', 'file']);
 const CLASSIFICATIONS: ReadonlySet<string> = new Set(['platform_rejected', 'send_failed', 'unknown']);
 const STATUSES: ReadonlySet<string> = new Set(['pending', 'delivered', 'exhausted', 'stale']);
+
+function parseProgressSummary(raw: unknown): WeChatPendingProgressSummary | undefined {
+  if (!raw || typeof raw !== 'object') { return undefined; }
+  const s = raw as Record<string, unknown>;
+  if (typeof s.missed !== 'number' || !(s.missed > 0)) { return undefined; }
+  return { missed: Math.floor(s.missed), ...(typeof s.last === 'string' && s.last ? { last: s.last.slice(0, 160) } : {}) };
+}
 
 /** Defensive parse of a hand-edited or partially written ledger; anything malformed is dropped, not trusted. */
 export function parsePendingDeliveries(raw: unknown): WeChatPendingDelivery[] {
@@ -65,6 +101,7 @@ export function parsePendingDeliveries(raw: unknown): WeChatPendingDelivery[] {
     if (typeof e.id !== 'string' || typeof e.peer !== 'string' || typeof e.filePath !== 'string' || typeof e.sha256 !== 'string'
       || typeof e.fileName !== 'string' || typeof e.bytes !== 'number' || typeof e.createdAt !== 'string') { continue; }
     if (!KINDS.has(String(e.kind)) || !CLASSIFICATIONS.has(String(e.classification)) || !STATUSES.has(String(e.status))) { continue; }
+    const progressSummary = parseProgressSummary(e.progressSummary);
     out.push({
       id: e.id, peer: e.peer, filePath: e.filePath, sha256: e.sha256, fileName: e.fileName,
       kind: e.kind as WeChatPendingDeliveryKind, bytes: e.bytes,
@@ -72,6 +109,7 @@ export function parsePendingDeliveries(raw: unknown): WeChatPendingDelivery[] {
       ...(typeof e.apiCode === 'number' ? { apiCode: e.apiCode } : {}),
       ...(typeof e.diagnosticId === 'string' ? { diagnosticId: e.diagnosticId } : {}),
       ...(typeof e.taskId === 'string' ? { taskId: e.taskId } : {}),
+      ...(progressSummary ? { progressSummary } : {}),
       createdAt: e.createdAt,
       attempts: typeof e.attempts === 'number' && e.attempts >= 0 ? e.attempts : 0,
       status: e.status as WeChatPendingDeliveryStatus,

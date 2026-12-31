@@ -666,9 +666,10 @@ describe('completed-pending-delivery ledger (Issue #5788 / T-140)', () => {
     (channel as any).contexts.set('user-123', 'ctx-video');
     return channel;
   };
-  const refusedClient = (sendVideo = vi.fn().mockRejectedValue(new WeChatApiError(-2, { errmsg: 'prepare failed', diagnosticId: 'diag-7' }))) => ({
+  const refusedClient = (sendVideo = vi.fn().mockRejectedValue(new WeChatApiError(-2, { errmsg: 'prepare failed', diagnosticId: 'diag-7' })),
+    sendText = vi.fn().mockResolvedValue(undefined)) => ({
     uploadMedia: vi.fn().mockResolvedValue({ media: { encrypt_query_param: 'cdn' }, size: 13, encryptedSize: 16 }),
-    sendVideo, sendText: vi.fn().mockResolvedValue(undefined), hasToken: mockHasToken,
+    sendVideo, sendText, hasToken: mockHasToken,
   });
   const writeTmp = (name: string, data: string) => {
     const file = join(stateDir, name); writeFileSync(file, Buffer.from(data)); tmpFiles.push(file); return file;
@@ -725,6 +726,57 @@ describe('completed-pending-delivery ledger (Issue #5788 / T-140)', () => {
     const restarted = readyWithState(); (restarted as any).client = client;
     expect(await restarted.resendPendingForPeer('user-123')).toEqual({ resent: 0, exhausted: 0, stale: 0, skipped: 0 });
     expect(sendVideo).toHaveBeenCalledTimes(1);
+  });
+
+  it('refused progress/heartbeat text is folded into the entry and restated as ONE merged summary — never replayed (#5788 ③)', async () => {
+    const channel = readyWithState();
+    const refuse = () => new WeChatApiError(-2, { errmsg: 'prepare failed', diagnosticId: 'diag-7' });
+    (channel as any).client = refusedClient(vi.fn().mockRejectedValue(refuse()), vi.fn().mockRejectedValue(refuse()));
+    // Progress and heartbeat text refused (-2), then the artifact refused — same turn.
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'text', text: 'progress: rendering 60%' })).rejects.toThrow('NOT sent');
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'text', text: 'heartbeat: still working on the video' })).rejects.toThrow('NOT sent');
+    const file = writeTmp('summary.mp4', 'fake-mp4-body');
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: file })).rejects.toThrow('NOT sent');
+    expect((await channel.listPendingDeliveries('user-123'))[0].progressSummary).toEqual({ missed: 2, last: 'heartbeat: still working on the video' });
+    // New peer message → re-send → exactly ONE summary naming the file and the missed progress.
+    const client = { ...refusedClient(vi.fn().mockResolvedValue('re-1')) };
+    (channel as any).client = client;
+    expect(await channel.resendPendingForPeer('user-123')).toEqual({ resent: 1, exhausted: 0, stale: 0, skipped: 0 });
+    expect(client.sendText).toHaveBeenCalledTimes(1);
+    const [[{ content }]] = client.sendText.mock.calls;
+    expect(content).toContain('summary.mp4');
+    expect(content).toContain('2 earlier progress updates');
+    expect(content).toContain('heartbeat: still working on the video');
+    expect(content).not.toContain('rendering 60%');
+    // The tally was consumed with the entry: a later refusal starts from zero.
+    (channel as any).client = refusedClient();
+    const again = writeTmp('again.mp4', 'fake-mp4-body-2');
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: again })).rejects.toThrow('NOT sent');
+    expect((await channel.listPendingDeliveries('user-123'))[0].progressSummary).toBeUndefined();
+  });
+
+  it('a successful text delivery clears the missed-progress tally; two re-sent files share ONE summary that also states what expired', async () => {
+    const channel = readyWithState();
+    const refuse = () => new WeChatApiError(-2, { errmsg: 'prepare failed' });
+    (channel as any).client = refusedClient(vi.fn().mockRejectedValue(refuse()), vi.fn().mockRejectedValue(refuse()));
+    await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'text', text: 'stale progress' })).rejects.toThrow('NOT sent');
+    // The next text reaches the peer → the earlier miss is no longer "missed".
+    (channel as any).client = refusedClient(vi.fn().mockRejectedValue(refuse()));
+    await (channel as any).doSendMessage({ chatId: 'user-123', type: 'text', text: 'progress: ok' });
+    const a = writeTmp('a.mp4', 'fake-mp4-a'); const b = writeTmp('b.mp4', 'fake-mp4-b'); const c = writeTmp('c.mp4', 'fake-mp4-c');
+    for (const f of [a, b, c]) { await expect((channel as any).doSendMessage({ chatId: 'user-123', type: 'file', filePath: f })).rejects.toThrow('NOT sent'); }
+    const pending = await channel.listPendingDeliveries('user-123');
+    expect(pending.map((e: any) => e.fileName).sort()).toEqual(['a.mp4', 'b.mp4', 'c.mp4']);
+    expect(pending.every((e: any) => e.progressSummary === undefined)).toBe(true);
+    writeFileSync(c, Buffer.from('tampered'));
+    const client = { ...refusedClient(vi.fn().mockResolvedValue('re-2')) };
+    (channel as any).client = client;
+    expect(await channel.resendPendingForPeer('user-123')).toEqual({ resent: 2, exhausted: 0, stale: 1, skipped: 0 });
+    expect(client.sendText).toHaveBeenCalledTimes(1);
+    const [[{ content }]] = client.sendText.mock.calls;
+    expect(content).toContain('a.mp4, b.mp4');
+    expect(content).toContain('1 earlier attachment could not be re-sent');
+    expect(content).not.toContain('stale progress');
   });
 
   it('an artifact whose content changed since the refusal is marked stale and is not sent', async () => {
