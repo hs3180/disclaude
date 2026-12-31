@@ -41,6 +41,9 @@ const logger = createLogger('WeChatChannel');
 /** Default API base URL for WeChat ilink Bot API. */
 const DEFAULT_BASE_URL = 'https://ilinkai.weixin.qq.com';
 
+/** Default #5804 merge window (ms) between an attachment notification and the same peer's next text. */
+const DEFAULT_MERGE_WINDOW_MS = 12_000;
+
 /**
  * WeChat Channel.
  *
@@ -183,6 +186,9 @@ export class WeChatChannel extends BaseChannel<WeChatChannelConfig> {
         state: session,
         onContext: (peer, token) => { this.contexts.set(peer, token); this.welcome?.request(peer); },
         resolveAttachment: (item, signal) => downloadWeChatMedia(item, path.join(this.config.stateDir ?? path.join(tmpdir(), 'disclaude-wechat', this.id), 'media'), signal),
+        // #5804: a screenshot and the short instruction sent right after it (or before it) reach the
+        // session as one turn in arrival order; `mergeWindowMs: 0` keeps the separate turns.
+        mergeWindowMs: this.config.mergeWindowMs ?? DEFAULT_MERGE_WINDOW_MS,
         checkpoint: store && session ? async (state) => {
           await store.saveSession({ ...state, botId: session.botId, contexts: Object.fromEntries(this.contexts) });
         } : undefined,
