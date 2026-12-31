@@ -21,6 +21,11 @@ export { TriggerModeManager, type TriggerModeRecord } from './passive-mode.js';
 
 // Mention Detection
 export { MentionDetector, type BotInfo } from './mention-detector.js';
+export {
+  recoverBotIdentity,
+  BOT_IDENTITY_RECOVERY_DELAYS_MS,
+  type BotIdentityRecoveryResult,
+} from './bot-identity-recovery.js';
 
 // Welcome Handler
 export { WelcomeHandler } from './welcome-handler.js';

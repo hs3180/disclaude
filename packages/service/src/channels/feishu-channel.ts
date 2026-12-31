@@ -45,6 +45,7 @@ import {
   messageLogger,
   type MessageCallbacks,
   WsConnectionManager,
+  recoverBotIdentity,
 } from './feishu/index.js';
 import { VIDEO_EXTENSIONS, extractVideoCover } from '../utils/video-cover-extractor.js';
 import {
@@ -302,6 +303,8 @@ export class FeishuChannel extends BaseChannel<FeishuChannelConfig> {
 
   /** WebSocket connection manager for health detection & auto-reconnect (Issue #1351) */
   private wsConnectionManager?: WsConnectionManager;
+  /** In-flight bot/v3/info retry loop shared by concurrent triggers (Issue #5794). */
+  private botIdentityRecovery?: Promise<void>;
 
   // Modular components
   private triggerModeManager: TriggerModeManager;
@@ -521,6 +524,11 @@ export class FeishuChannel extends BaseChannel<FeishuChannelConfig> {
     // Set client on mention detector and fetch bot info
     this.mentionDetector.setClient(this.client);
     await this.mentionDetector.fetchBotInfo();
+    if (!this.mentionDetector.hasBotInfo()) {
+      // Issue #5794: a startup DNS failure must not leave the identity unloaded
+      // for the life of the process; the WebSocket-ready hook retries below.
+      logger.warn({ id: this.id }, 'Bot identity unavailable at start; will retry once the WebSocket is ready');
+    }
 
     // Initialize message handler
     this.feishuMessageHandler.initialize(this.client);
@@ -645,6 +653,9 @@ export class FeishuChannel extends BaseChannel<FeishuChannelConfig> {
       logger.info({ attempt }, 'WebSocket reconnected successfully');
       // Flush offline message queue after reconnect
       void this.flushOfflineQueue();
+      // Issue #5794: the first handshake and every reconnect are the moments a
+      // DNS-starved startup can finally load the bot identity it missed.
+      void this.recoverBotIdentityIfNeeded('ws-ready');
     });
 
     this.wsConnectionManager.on('reconnectFailed', (totalAttempts) => {
@@ -677,6 +688,40 @@ export class FeishuChannel extends BaseChannel<FeishuChannelConfig> {
     attachmentManager.cleanupOldAttachments();
 
     logger.info('FeishuChannel stopped');
+  }
+
+  /**
+   * Re-run the bot/v3/info lookup when the connection is usable but this
+   * channel still has no identity (Issue #5794). Concurrent triggers share one
+   * bounded retry loop; stopping the channel ends it. Never rejects.
+   */
+  private recoverBotIdentityIfNeeded(trigger: string): Promise<void> {
+    if (this.botIdentityRecovery) { return this.botIdentityRecovery; }
+    if (!this.isRunning || this.mentionDetector.hasBotInfo()) { return Promise.resolve(); }
+    const { id } = this;
+    logger.info({ id, trigger }, 'Bot identity missing after WebSocket ready; starting bounded recovery');
+    const run = async (): Promise<void> => {
+      const result = await recoverBotIdentity({
+        attempt: async () => {
+          await this.mentionDetector.fetchBotInfo();
+          return this.mentionDetector.hasBotInfo();
+        },
+        isStopped: () => !this.isRunning,
+      });
+      if (result === 'recovered') {
+        logger.info({ id, trigger, result }, 'Bot identity recovered after WebSocket ready');
+      } else {
+        logger.warn({ id, trigger, result }, 'Bot identity recovery ended without an identity');
+      }
+    };
+    this.botIdentityRecovery = run()
+      .catch((err: unknown) => {
+        logger.warn({ id, trigger, err }, 'Bot identity recovery failed');
+      })
+      .finally(() => {
+        this.botIdentityRecovery = undefined;
+      });
+    return this.botIdentityRecovery;
   }
 
   protected async doSendMessage(message: OutgoingMessage): Promise<string | void> {
