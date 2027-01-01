@@ -41,15 +41,15 @@ export interface ProcessRunner {
   run(
     command: string,
     args: string[],
-    options?: { cwd?: string; timeoutMs?: number }
+    options?: { cwd?: string; timeoutMs?: number; env?: Record<string, string | undefined> }
   ): Promise<RunnerResult>;
 }
 
 /** Agent harness ids accepted by `disclaude harness` (config `agent.agentBackend` values; the key keeps its historical name). */
-export type HarnessId = 'claude' | 'pi' | 'codex' | 'dsh';
+export type HarnessId = 'claude' | 'pi' | 'codex' | 'dsh' | 'agy';
 
-/** Where a harness runtime must be discoverable after installation. */
-export type InstallTarget = 'path-cli' | 'node-modules';
+/** Where a harness runtime is installed: PATH CLI, optional Node modules, or a non-npm managed script download. */
+export type InstallTarget = 'path-cli' | 'node-modules' | 'script';
 
 /** Credential-shaped environment names never forwarded to package managers. */
 const SECRET_ENV_PATTERN = /(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?)$/i;
@@ -89,7 +89,7 @@ export function createDefaultRunner(
     async run(
       command: string,
       args: string[],
-      options: { cwd?: string; timeoutMs?: number } = {}
+      options: { cwd?: string; timeoutMs?: number; env?: Record<string, string | undefined> } = {}
     ): Promise<RunnerResult> {
       try {
         const { stdout, stderr } = (await execFile(command, args, {
@@ -97,7 +97,7 @@ export function createDefaultRunner(
           timeout: options.timeoutMs ?? 120_000,
           maxBuffer: 16 * 1024 * 1024,
           encoding: 'utf8',
-          env: sanitizeChildEnv(env),
+          env: sanitizeChildEnv(options.env ?? env),
         })) as { stdout?: string; stderr?: string };
         return { code: 0, stdout: stdout ?? '', stderr: stderr ?? '' };
       } catch (error) {

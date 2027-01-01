@@ -1,4 +1,6 @@
 import { isPrivateWorkflowRequest, type PrivateWorkflowRequest } from './channels/feishu/private-workflows.js';
+import { AgentTaskEntryError, type AgentTaskEntry, type AgentTaskEntryErrorCode } from './agents/agent-task-entry.js';
+import { isTaskQuestionAskRequest, TaskQuestionRequestError, type TaskQuestionHostHandlers } from './goals/task-question-rest.js';
 /**
  * HTTP API Server for disclaude service.
  *
@@ -43,6 +45,36 @@ import type {
 } from './research/watch-service.js';
 
 const logger = createLogger('HttpApiServer');
+
+/** Issue #5549: agent task entry error code → HTTP status. `rejected` is the owner's
+ * refusal (Project/permission gone, duplicate operation) — a request the current state
+ * cannot satisfy; `closing` is the service draining, so retryable later. */
+const AGENT_TASK_ERROR_STATUS: Readonly<Record<AgentTaskEntryErrorCode, number>> = {
+  'invalid-request': 400,
+  'project-unavailable': 400,
+  'directory-unavailable': 400,
+  'directory-outside-project': 400,
+  rejected: 400,
+  'no-verified-turn': 403,
+  'not-found': 404,
+  closing: 503,
+};
+
+/** Issue #5549: the `{chatId, id[, wait]}` body for result/stop. Like `start`, these
+ * endpoints accept no identity field: an unknown key is refused, not ignored. */
+function agentTaskTarget(body: Record<string, unknown>, allowWait: boolean):
+  | { chatId: string; id: string; wait?: number }
+  | { error: string } {
+  const allowed = allowWait ? new Set(['chatId', 'id', 'wait']) : new Set(['chatId', 'id']);
+  const extra = Object.keys(body).filter(key => !allowed.has(key));
+  if (extra.length) { return { error: `Agent task request must not carry ${extra.join(', ')}: identity is supplied by the service` }; }
+  if (typeof body.chatId !== 'string' || !body.chatId.trim()) { return { error: 'chatId is required' }; }
+  if (typeof body.id !== 'string' || !body.id.trim()) { return { error: 'id is required' }; }
+  if (body.wait !== undefined && (typeof body.wait !== 'number' || !Number.isFinite(body.wait) || body.wait < 0)) {
+    return { error: 'wait must be a non-negative number of seconds' };
+  }
+  return { chatId: body.chatId, id: body.id, ...(body.wait === undefined ? {} : { wait: body.wait }) };
+}
 
 export interface ChannelCapabilitySnapshot {
   id: string;
@@ -379,12 +411,25 @@ export class HttpApiServer {
   setPrivateWorkflowHandler(handler: (request: PrivateWorkflowRequest) => Promise<{ actionId: string }>): void {
     this.privateWorkflowHandler = handler;
   }
+  /** Issue #5549: the standalone subtask entry (CLI `agent_task_*` + built-in skill). */
+  private agentTaskEntry?: Pick<AgentTaskEntry, 'start' | 'result' | 'stop'>;
+  setAgentTaskEntry(entry: Pick<AgentTaskEntry, 'start' | 'result' | 'stop'>): void {
+    this.agentTaskEntry = entry;
+  }
+
+  /** #5591 G1: task question ask entry (binds to a live Goal turn host-side). */
+  private taskQuestionHandler?: TaskQuestionHostHandlers;
+  setTaskQuestionHandler(handlers: TaskQuestionHostHandlers): void {
+    this.taskQuestionHandler = handlers;
+  }
 
   private sendInteractiveHandler?: SendInteractiveHandler;
   private listTempChatsHandler?: ListTempChatsHandler;
 
   /** Issue #5603: structured read-only chat history provider. */
   private historyQueryHandler?: (options: { chatId: string; days?: number; limit?: number; backfill?: boolean }) => Promise<unknown>;
+  /** Issue #5763: read-only occurrence ledger lookup (`GET /api/schedule/occurrences`). */
+  private occurrenceQueryHandler?: (query: { taskId: string; at: string }) => Promise<unknown>;
   /** T-089 rework (#5197): research doc comment watch session controller. */
   private researchWatchController?: ResearchWatchController;
   private uploadImageHandler?: UploadImageHandler;
@@ -711,6 +756,13 @@ export class HttpApiServer {
     this.addRoute('POST', '/api/send-message', this.handleSendMessage.bind(this));
     // Issue #4279: REST parity with REST API sendCard.
     this.addRoute('POST', '/api/private-workflows', this.handlePrivateWorkflow.bind(this));
+    // Issue #5549: standalone subtask entry (CLI `agent_task_*` + built-in skill).
+    // The body names only the chat; actor/source/thread come from the service's own
+    // record of that chat's active verified human turn, so no identity field is read here.
+    this.addRoute('POST', '/api/agent-tasks', this.handleAgentTaskStart.bind(this));
+    this.addRoute('POST', '/api/agent-tasks/result', this.handleAgentTaskResult.bind(this));
+    this.addRoute('POST', '/api/agent-tasks/stop', this.handleAgentTaskStop.bind(this));
+    this.addRoute('POST', '/api/task-questions', this.handleTaskQuestion.bind(this));
     this.addRoute('POST', '/api/send-card', this.handleSendCard.bind(this));
     // Issue #4279: REST parity with REST API sendInteractive.
     this.addRoute('POST', '/api/send-interactive', this.handleSendInteractive.bind(this));
@@ -731,6 +783,7 @@ export class HttpApiServer {
     // Issue #5603: read-only structured chat history for agents (CLI parity).
     // GET but authRequired: the payload is conversation content, not a health check.
     this.addRoute('GET', '/api/history/query', this.handleHistoryQuery.bind(this), true);
+    this.addRoute('GET', '/api/schedule/occurrences', this.handleScheduleOccurrenceQuery.bind(this), true);
     // T-089 rework (#5197): on-demand research doc comment watch session
     // (`disclaude research watch start|stop|status|add|remove`). The mutating
     // routes are POSTs (token-gated); status is GET but authRequired because it
@@ -747,9 +800,48 @@ export class HttpApiServer {
     this.historyQueryHandler = handler;
   }
 
+  /** Issue #5763: set the read-only schedule occurrence lookup backend. */
+  setOccurrenceQueryHandler(handler: (query: { taskId: string; at: string }) => Promise<unknown>): void {
+    this.occurrenceQueryHandler = handler;
+  }
+
   /** T-089 rework (#5197): set the research doc comment watch session controller. */
   setResearchWatchController(controller: ResearchWatchController): void {
     this.researchWatchController = controller;
+  }
+
+  /**
+   * Issue #5763: `GET /api/schedule/occurrences?taskId=<id>&at=<ISO instant>` —
+   * read-only lookup of ONE scheduled occurrence by task ID and original
+   * scheduled instant (an offset-carrying ISO such as `2026-11-25T08:00:00+08:00`
+   * is accepted). `occurrence` is `null` when the ledger cannot answer (not
+   * wired, or this lifetime recorded no start); an unrecorded instant is
+   * reported as the derived `pending` / `missed` / `unknown` classification —
+   * never a fabricated result. Nothing is re-executed or re-notified.
+   */
+  private async handleScheduleOccurrenceQuery(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.occurrenceQueryHandler) {
+      this.sendJson(res, 503, { ok: false, message: 'schedule occurrence handler not configured' });
+      return;
+    }
+    const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+    const taskId = url.searchParams.get('taskId')?.trim();
+    const at = url.searchParams.get('at')?.trim();
+    if (!taskId || !at) {
+      this.sendJson(res, 400, { ok: false, message: 'taskId and at query parameters are required' });
+      return;
+    }
+    if (Number.isNaN(Date.parse(at))) {
+      this.sendJson(res, 400, { ok: false, message: 'at must be an ISO instant, e.g. 2026-11-25T08:00:00+08:00' });
+      return;
+    }
+    try {
+      const occurrence = await this.occurrenceQueryHandler({ taskId, at });
+      this.sendJson(res, 200, { ok: true, occurrence: occurrence ?? null });
+    } catch (err) {
+      logger.error({ err }, 'schedule occurrence query handler error');
+      this.sendJson(res, 500, { ok: false, message: err instanceof Error ? err.message : 'schedule occurrence query failed' });
+    }
   }
 
   private async handleHistoryQuery(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -1491,6 +1583,83 @@ export class HttpApiServer {
     if (!isPrivateWorkflowRequest(body)) {this.sendJson(res, 400, { ok: false, message: 'Invalid private workflow request' }); return;}
     try {this.sendJson(res, 200, { ok: true, ...await this.privateWorkflowHandler(body) });}
     catch {this.sendJson(res, 500, { ok: false, message: 'Private workflow request failed' });}
+  }
+
+  /**
+   * Issue #5549: POST /api/agent-tasks — start a subtask under the chat's active
+   * verified turn. The body is passed to the entry unchanged: the entry, not the
+   * transport, is where identity fields are refused, so REST and CLI share one rule.
+   */
+  private async handleAgentTaskStart(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // Starts executable work with the identity of a verified human turn: never in unauthenticated API mode.
+    if (!this.config.apiToken) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks require API authentication' }); return;}
+    const entry = this.agentTaskEntry;
+    if (!entry) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks unavailable' }); return;}
+    const body = await this.readOptionalJsonObject(req, res);
+    if (!body) { return; }
+    await this.answerAgentTask(res, () => entry.start(body));
+  }
+
+  /** Issue #5549: POST /api/agent-tasks/result — `{chatId, id, wait?}`; running until the native turn settles. */
+  private async handleAgentTaskResult(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.config.apiToken) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks require API authentication' }); return;}
+    const entry = this.agentTaskEntry;
+    if (!entry) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks unavailable' }); return;}
+    const body = await this.readOptionalJsonObject(req, res);
+    if (!body) { return; }
+    const target = agentTaskTarget(body, true);
+    if ('error' in target) { this.sendJson(res, 400, { ok: false, code: 'invalid-request', message: target.error }); return; }
+    const { chatId, id } = target;
+    await this.answerAgentTask(res, () => entry.result(id, chatId, target.wait === undefined ? {} : { wait: target.wait }));
+  }
+
+  /** Issue #5549: POST /api/agent-tasks/stop — `{chatId, id}`; stops only that task. */
+  private async handleAgentTaskStop(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.config.apiToken) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks require API authentication' }); return;}
+    const entry = this.agentTaskEntry;
+    if (!entry) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks unavailable' }); return;}
+    const body = await this.readOptionalJsonObject(req, res);
+    if (!body) { return; }
+    const target = agentTaskTarget(body, false);
+    if ('error' in target) { this.sendJson(res, 400, { ok: false, code: 'invalid-request', message: target.error }); return; }
+    await this.answerAgentTask(res, () => Promise.resolve(entry.stop(target.id, target.chatId)));
+  }
+
+  /** Issue #5549: entry error code → HTTP status. Only code+message leave the service;
+   * entry messages name nothing outside the request. */
+  private async answerAgentTask(res: ServerResponse, run: () => Promise<object>): Promise<void> {
+    try {
+      this.sendJson(res, 200, { ok: true, ...await run() });
+    } catch (err) {
+      if (err instanceof AgentTaskEntryError) {
+        this.sendJson(res, AGENT_TASK_ERROR_STATUS[err.code], { ok: false, code: err.code, message: err.message });
+        return;
+      }
+      logger.error({ err }, 'agent task request failed');
+      this.sendJson(res, 500, { ok: false, code: 'internal', message: 'Agent task request failed' });
+    }
+  }
+
+  /**
+   * POST /api/task-questions handler (#5591 G1) — the ask half only; answers
+   * arrive solely through the verified Feishu card callback. The body's
+   * identity fields are a claim the host checks against live Goal bindings,
+   * so this route selects who is asked and never runs unauthenticated. Only
+   * the host's own admission verdict (409/503 with a constant reason) is
+   * reflected; channel and SDK failures stay opaque.
+   */
+  private async handleTaskQuestion(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.config.apiToken) {this.sendJson(res, 503, { ok: false, message: 'Task questions require API authentication' }); return;}
+    if (!this.taskQuestionHandler) {this.sendJson(res, 503, { ok: false, message: 'Task questions unavailable' }); return;}
+    let body: unknown;
+    try {body = JSON.parse(await readBody(req));}
+    catch {this.sendJson(res, 400, { ok: false, message: 'Invalid task question request' }); return;}
+    if (!isTaskQuestionAskRequest(body)) {this.sendJson(res, 400, { ok: false, message: 'Invalid task question request' }); return;}
+    try {this.sendJson(res, 200, { ok: true, record: await this.taskQuestionHandler.ask(body) });}
+    catch (error) {
+      if (error instanceof TaskQuestionRequestError) {this.sendJson(res, error.status, { ok: false, reason: error.reason, message: error.message }); return;}
+      this.sendJson(res, 500, { ok: false, message: 'Task question request failed' });
+    }
   }
 
   private async handleSendCard(

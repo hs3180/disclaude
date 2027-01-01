@@ -80,3 +80,35 @@ it('prepends the automatically resolved launcher after a task overrides PATH', (
   expect(env.DISCLAUDE_BROWSER_RUNTIME).toBe(resolveBrowserRuntimePath(source));
   expect(env).not.toHaveProperty('BU_CDP_URL');
 });
+
+describe('channel API credential at the spawn boundary (#5789)', () => {
+  it("mirrors the service's current address and token onto options frozen before the publish", () => {
+    vi.stubEnv('DISCLAUDE_API_BASE_URL', undefined);
+    vi.stubEnv('DISCLAUDE_API_TOKEN', undefined);
+    // Options for the first turn after a restart: the HTTP API has not bound yet.
+    const frozen = buildSdkEnv('test', undefined, { PATH: '/usr/bin' });
+    expect(frozen).not.toHaveProperty('DISCLAUDE_API_BASE_URL');
+    expect(frozen).not.toHaveProperty('DISCLAUDE_API_TOKEN');
+    // The server binds and publishes; the child process is spawned afterwards.
+    vi.stubEnv('DISCLAUDE_API_BASE_URL', 'http://127.0.0.1:43125');
+    vi.stubEnv('DISCLAUDE_API_TOKEN', 'current-token');
+    const env = browserAgentEnv(frozen);
+    expect(env.DISCLAUDE_API_BASE_URL).toBe('http://127.0.0.1:43125');
+    expect(env.DISCLAUDE_API_TOKEN).toBe('current-token');
+  });
+
+  it('replaces a stale credential from a previous service instance and clears it when none is published', () => {
+    vi.stubEnv('DISCLAUDE_API_BASE_URL', 'http://127.0.0.1:43126');
+    vi.stubEnv('DISCLAUDE_API_TOKEN', 'restarted-token');
+    const env = browserAgentEnv({
+      PATH: '/usr/bin', DISCLAUDE_API_BASE_URL: 'http://127.0.0.1:1', DISCLAUDE_API_TOKEN: 'stale',
+    });
+    expect(env.DISCLAUDE_API_BASE_URL).toBe('http://127.0.0.1:43126');
+    expect(env.DISCLAUDE_API_TOKEN).toBe('restarted-token');
+    vi.stubEnv('DISCLAUDE_API_BASE_URL', undefined);
+    vi.stubEnv('DISCLAUDE_API_TOKEN', undefined);
+    const cleared = browserAgentEnv(env);
+    expect(cleared).not.toHaveProperty('DISCLAUDE_API_BASE_URL');
+    expect(cleared).not.toHaveProperty('DISCLAUDE_API_TOKEN');
+  });
+});

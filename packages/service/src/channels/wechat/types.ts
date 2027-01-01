@@ -34,6 +34,13 @@ export interface WeChatChannelConfig extends ChannelConfig {
    * original chatId.
    */
   peerIdentityDir?: string;
+  /**
+   * Merge window (#5804) in milliseconds: an attachment notification and the same
+   * peer's text that closely follows it (either order) become one turn in arrival
+   * order instead of each opening its own. `0` restores the separate turns.
+   * Default 12000; inert while the channel has no media recovery checkpoint.
+   */
+  mergeWindowMs?: number;
 }
 
 // ---------------------------------------------------------------------------

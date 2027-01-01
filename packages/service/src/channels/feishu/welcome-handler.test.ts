@@ -72,7 +72,7 @@ describe('WelcomeHandler', () => {
         { user_id: { open_id: 'ou_joiner' } },
       ],
     });
-    expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith('oc_native_group', 'group', ['ou_joiner']);
+    expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith('oc_native_group', 'group');
     expect(mockService.handleBotAddedToGroup).not.toHaveBeenCalled();
   });
 
@@ -93,6 +93,46 @@ describe('WelcomeHandler', () => {
     await dispatcher.invoke(envelope, { needCheck: false });
     await dispatcher.invoke(envelope, { needCheck: false });
     expect(sendMessage).toHaveBeenCalledExactlyOnceWith('oc_private', 'Brief welcome');
+  });
+
+  it('sends no automatic message when humans join a group the bot is already in (#5761)', async () => {
+    const sendMessage = vi.fn().mockResolvedValue(undefined);
+    const service = new WelcomeService({ generateWelcomeMessage: () => 'Full first-contact welcome', sendMessage });
+    const nativeHandler = new WelcomeHandler('test_app_id', () => true);
+    nativeHandler.setWelcomeService(service);
+    // One join can arrive through both registrations (legacy member-added and
+    // native user-added); a later joiner arrives the same way. None may post.
+    const legacyJoin: FeishuChatMemberAddedEventData = {
+      event: {
+        chat_id: 'oc_group',
+        timestamp: '1234567890',
+        members: [{ member_id_type: 'open_id', member_id: 'ou_second_human' }],
+        operator: { operator_id_type: 'open_id', operator_id: 'ou_admin' },
+      },
+    };
+    await nativeHandler.handleChatMemberAdded(legacyJoin);
+    await nativeHandler.handleUserAdded({ chat_id: 'oc_group', users: [{ user_id: { open_id: 'ou_second_human' } }] });
+    await nativeHandler.handleUserAdded({ chat_id: 'oc_group', users: [{ user_id: { open_id: 'ou_third_human' } }] });
+    expect(sendMessage).not.toHaveBeenCalled();
+    // A join must not consume the group's automatic-prompt slot either.
+    expect(service.claimPrompt('oc_group')).toBe(true);
+  });
+
+  it('still delivers one welcome when the bot-added event arrives through both registrations', async () => {
+    const sendMessage = vi.fn().mockResolvedValue(undefined);
+    const service = new WelcomeService({ generateWelcomeMessage: () => 'Full first-contact welcome', sendMessage });
+    const nativeHandler = new WelcomeHandler('test_app_id', () => true);
+    nativeHandler.setWelcomeService(service);
+    await nativeHandler.handleChatMemberAdded({
+      event: {
+        chat_id: 'oc_group',
+        timestamp: '1234567890',
+        members: [{ member_id_type: 'app_id', member_id: 'test_app_id' }],
+        operator: { operator_id_type: 'open_id', operator_id: 'ou_admin' },
+      },
+    });
+    await nativeHandler.handleBotAdded({ app_id: 'test_app_id', chat_id: 'oc_group' });
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith('oc_group', 'Full first-contact welcome');
   });
 
   it('skips native joins while stopped or addressed to a different app', async () => {
@@ -235,11 +275,7 @@ describe('WelcomeHandler', () => {
 
       await handler.handleChatMemberAdded(data);
 
-      expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith(
-        'oc_group456',
-        'group',
-        ['ou_user1', 'ou_user2'],
-      );
+      expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith('oc_group456', 'group');
       expect(mockService.handleBotAddedToGroup).not.toHaveBeenCalled();
     });
 
@@ -372,11 +408,7 @@ describe('WelcomeHandler', () => {
 
       // Bot not in members (wrong member_id_type or wrong member_id), so user join handler
       expect(mockService.handleBotAddedToGroup).not.toHaveBeenCalled();
-      expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith(
-        'oc_test',
-        'group',
-        ['test_app_id', 'different_app', 'ou_user1'],  // All filtered as non-bot users
-      );
+      expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith('oc_test', 'group');
     });
 
     it('should handle members array with undefined entries gracefully', async () => {
@@ -395,11 +427,7 @@ describe('WelcomeHandler', () => {
 
       await handler.handleChatMemberAdded(data);
 
-      expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith(
-        'oc_group',
-        'group',
-        ['ou_user1', 'ou_user2'],
-      );
+      expect(mockService.handleUserJoinedGroup).toHaveBeenCalledWith('oc_group', 'group');
     });
   });
 });

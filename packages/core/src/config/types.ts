@@ -78,6 +78,51 @@ export interface MiniSweAgentConfig {
 }
 
 /**
+ * Google Antigravity CLI (`agy`) backend settings (Issue #5807).
+ *
+ * disclaude drives the real `agy` TUI through a pty and reads replies from
+ * agy's own transcripts (headless `--input-format stream-json` is the
+ * fallback). Google sign-in lives in an isolated per-account HOME that agy
+ * owns (`disclaude harness login agy`); no API key or bound-LLM credential is
+ * used by this backend.
+ */
+export interface AgyAgentConfig {
+  /** Executable name or absolute path. Default: managed harness copy, then `agy` on PATH. */
+  binary?: string;
+  /** Isolated agy HOME (overrides DISCLAUDE_AGY_HOME). Default ~/.local/state/disclaude/agy/home. */
+  home?: string;
+  /** Driver transport: real TUI over pty (default auto), or headless stream-json fallback. */
+  transport?: 'auto' | 'tui' | 'headless';
+  /** agy agent mode flag: `auto` (default, policy a: agy's own tools enabled) or `default`. */
+  mode?: 'auto' | 'default';
+  /** Per-turn wall-clock timeout in ms (default 900000). */
+  timeoutMs?: number;
+  /** Turn idle timeout in ms before cancelling a silent turn (default 240000). */
+  idleTimeoutMs?: number;
+  /** Screen-untrustworthy fallback: how long a DONE transcript waits without READY before concluding (default 10000). */
+  turnStallMs?: number;
+  /** What to do when agy shows an approval prompt: ask via Feishu card (default), or allow/deny automatically. */
+  approvalPolicy?: 'ask' | 'allow' | 'deny';
+  /** Spare pre-started agy TUI instances (0..3, default 0; 0 disables background pre-warming). */
+  spareCount?: number;
+  /** Spare instance TTL in ms (default 600000). */
+  spareTtlMs?: number;
+  /** Maximum parked conversations kept for continuation (default 32). */
+  maxParked?: number;
+  /** Conversation retention in ms (default 86400000 = 24 h). */
+  keepConversationMs?: number;
+  /** Maximum conversations retained in the session store (default 32). */
+  maxConversations?: number;
+  /** Expose disclaude host tools to agy through the MCP bridge (default true). */
+  mcpTools?: boolean;
+  /**
+   * Allow writing oversized replay history (>180 KB) directly into agy's
+   * internal SQLite conversation store (default false; returns 413 instead).
+   */
+  seedOversizedReplay?: boolean;
+}
+
+/**
  * Claude's multi-agent model tiers (review 2026-11-06): the models that
  * pretend to be Claude Code's opus/sonnet/haiku slots. Every tier is
  * optional; an omitted tier falls back to the bound provider's
@@ -118,7 +163,7 @@ export interface AgentConfig {
   /** Claude-only model and environment settings. */
   claude?: ClaudeAgentConfig;
   /** Agent runtime. */
-  agentBackend?: 'claude' | 'pi' | 'codex' | 'dsh' | 'miniswe';
+  agentBackend?: 'claude' | 'pi' | 'codex' | 'dsh' | 'miniswe' | 'agy';
   /** DSH composition. Changes apply after service restart. Default: standard. */
   mode?: 'minimal' | 'standard';
   /** Optional isolated DSH home directory (overrides DSH_HOME). */
@@ -145,6 +190,12 @@ export interface AgentConfig {
    * `llms.<name>.api` connection.
    */
   miniswe?: MiniSweAgentConfig;
+  /**
+   * Google Antigravity CLI (`agy`) backend settings (Issue #5807). Only
+   * meaningful with `agentBackend: 'agy'`; Google sign-in and quota belong to
+   * agy's isolated HOME (`disclaude harness login agy`), never to `llms.*.api`.
+   */
+  agy?: AgyAgentConfig;
   /** Permission mode for SDK */
   permissionMode?: 'default' | 'bypassPermissions';
   /** Maximum concurrent tasks */
@@ -162,6 +213,14 @@ export interface AgentConfig {
    * a token trigger; 0 disables automatic compaction. DSH resolves its own policy.
    */
   autoCompactWindow?: number | 'auto';
+  /**
+   * Issue #5762 (T-120): narration-silent progress heartbeat brief (#5654).
+   * `detail`: `'labels'` (default) — recent model-authored tool labels plus
+   * the tool mix; `'tools'` — tool mix only; `'off'` — counts only, the
+   * pre-#5762 text. Labels are description-grade fields only (never command
+   * bodies, file contents, URLs or environment values).
+   */
+  progressHeartbeat?: { detail?: 'off' | 'tools' | 'labels' };
   /**
    * SDK HTTP request timeout in milliseconds.
    * Sets the ANTHROPIC_TIMEOUT environment variable for the SDK subprocess,

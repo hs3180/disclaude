@@ -24,6 +24,21 @@ import {
   npmGlobalPackages,
   resolveNodeModules,
 } from './detect.js';
+import {
+  AGY_MIN_VERSION,
+  AGY_PINNED_VERSION,
+  agyChildEnv,
+  agyIsolatedHome,
+  agyManagedBinary,
+  agyManagedDir,
+  agyVersionAtLeast,
+  findAgyBinary,
+  hasAgyLogin,
+  parseAgyVersionOutput,
+  probeAgyModels,
+  probeAgyUsage,
+  readAgyVersionFile,
+} from './agy.js';
 import type { HarnessId, ProcessRunner } from './types.js';
 
 export type CheckStatus = 'pass' | 'fail' | 'warn' | 'info';
@@ -145,6 +160,123 @@ export async function doctorHarness(
         ).join('; '),
         hint: 'The resolvable version differs from the repo pin: discoverable but unvalidated. Reinstall with `disclaude harness install pi` to pin the expected version.',
       });
+    }
+  } else if (id === 'agy') {
+    // agy: managed copy (or explicit/PATH binary) + isolated-home login +
+    // models/usage probes. Token contents are never read; existence only.
+    const home = agyIsolatedHome(options.env);
+    const managedBinary = agyManagedBinary(agyManagedDir(options.env));
+    const binary = findAgyBinary(options.env);
+    const agyEnv = agyChildEnv(options.env, home);
+    if (!binary) {
+      checks.push({
+        name: 'agy-binary',
+        status: 'fail',
+        detail: `no managed agy copy at ${managedBinary} and \`agy\` is not on PATH`,
+        hint: 'Run `disclaude harness install agy` (downloads and sha512-verifies Google\'s current release into the managed directory).',
+      });
+    } else {
+      const recorded = readAgyVersionFile(binary);
+      checks.push({
+        name: 'agy-binary',
+        status: 'pass',
+        detail: `${binary}${recorded ? ` (recorded version ${recorded})` : ''}; managed copy: ${managedBinary === binary ? 'yes' : 'no'}`,
+      });
+      let actualVersion = recorded;
+      let versionDetail: string;
+      try {
+        const probe = await options.runner.run(binary, ['--version'], { timeoutMs: 15_000, env: agyEnv });
+        const parsed = parseAgyVersionOutput(`${probe.stdout}\n${probe.stderr}`);
+        if (probe.code === 0 && parsed) {
+          actualVersion = parsed;
+          versionDetail = `agy ${parsed}`;
+        } else {
+          versionDetail = (probe.stderr || probe.stdout).trim().slice(-200) || `exited with ${probe.code}`;
+        }
+      } catch (error) {
+        versionDetail = error instanceof Error ? error.message : String(error);
+      }
+      if (!actualVersion) {
+        checks.push({
+          name: 'agy-version',
+          status: 'fail',
+          detail: `couldn't read the agy version (${versionDetail})`,
+          hint: 'The binary may be wrong or broken; reinstall with `disclaude harness install agy --yes`.',
+        });
+      } else if (!agyVersionAtLeast(actualVersion, AGY_MIN_VERSION)) {
+        checks.push({
+          name: 'agy-version',
+          status: 'fail',
+          detail: `agy ${actualVersion} is older than the supported minimum ${AGY_MIN_VERSION}`,
+          hint: 'Run `disclaude harness install agy --yes` to move to the manifest version.',
+        });
+      } else {
+        checks.push({
+          name: 'agy-version',
+          status: 'pass',
+          detail: `${versionDetail} (minimum ${AGY_MIN_VERSION}; validated pin ${AGY_PINNED_VERSION})`,
+        });
+      }
+    }
+    const loggedIn = hasAgyLogin(home);
+    checks.push(
+      loggedIn
+        ? {
+            name: 'login',
+            status: 'pass',
+            detail: `agy sign-in token file exists in the isolated HOME ${home} (contents never read by disclaude)`,
+          }
+        : {
+            name: 'login',
+            status: 'fail',
+            detail: `no agy sign-in token in the isolated HOME ${home}`,
+            hint: 'Run `disclaude harness login agy` once; agy stores its own token file inside that isolated HOME.',
+          }
+    );
+    if (binary) {
+      const models = await probeAgyModels(options.runner, binary, agyEnv);
+      checks.push(
+        models.ok
+          ? {
+              name: 'models',
+              status: models.models.length > 0 ? 'pass' : 'warn',
+              detail:
+                models.models.length > 0
+                  ? `agy models: ${models.models.join(', ')}`
+                  : 'agy models exited 0 but listed no models (check the signed-in account eligibility)',
+            }
+          : {
+              name: 'models',
+              status: 'fail',
+              detail: `agy models failed: ${models.error}`,
+              hint: loggedIn
+                ? 'Check network reachability and the account eligibility; `agy models` is the login health check.'
+                : 'Sign in first with `disclaude harness login agy`.',
+            }
+      );
+      const usage = await probeAgyUsage(options.runner, binary, agyEnv);
+      checks.push(
+        usage.ok
+          ? {
+              name: 'usage',
+              status: 'pass',
+              detail:
+                usage.windows.length > 0
+                  ? `agy usage: ${usage.windows
+                      .map(
+                        (window) =>
+                          `${window.name}${window.used !== undefined ? ` used ${window.used}` : ''}${window.limit !== undefined ? `/${window.limit}` : ''}${window.resetsAt ? ` resets ${window.resetsAt}` : ''}`
+                      )
+                      .join('; ')}`
+                  : 'agy usage --output-format json succeeded (no quota windows in report)',
+            }
+          : {
+              name: 'usage',
+              status: 'warn',
+              detail: `agy usage couldn't be read: ${usage.error}`,
+              hint: 'Quota reads can be slow or fail transiently; sign-in and models still determine whether the harness is usable.',
+            }
+      );
     }
   } else {
     // codex / dsh: the PATH CLI is the service's spawn target and is required.
