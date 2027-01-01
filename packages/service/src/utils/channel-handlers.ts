@@ -29,6 +29,7 @@ import type { ChatAgentCallbacks } from '../agents/types.js';
 import type { Logger } from 'pino';
 import type { WiredContext } from '../channel-lifecycle-manager.js';
 import { getIncomingInputSource } from '../agents/input-provenance.js';
+import { currentDeliveryTaskId } from '../agents/delivery-task-context.js';
 
 const routingLogger = coreCreateLogger('ChannelMessageRouter');
 
@@ -134,12 +135,16 @@ export function createChannelCallbacksFactory(
       addReaction: channel.addReaction.bind(channel),
     } : {}),
     sendMessage: async (chatId: string, text: string, parentMessageId?: string) => {
+      // #5788: inside a delivery scope the message names its task, so a channel
+      // can bind a refused attachment's pending-delivery record to the run.
+      const taskId = currentDeliveryTaskId();
       return await channel.sendMessage({
         chatId,
         type: 'text',
         text,
         threadId: parentMessageId,
         ...(threadRootId ? { threadRootId } : {}),
+        ...(taskId ? { taskId } : {}),
       });
     },
     sendCard: async (

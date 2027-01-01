@@ -1215,6 +1215,14 @@ export async function main(): Promise<void> {
         service.uploadFile(chatId, filePath, threadId)
       );
 
+      // Issue #5788 ②: wire GET /api/pending-deliveries to whichever channel
+      // keeps a "completed, pending delivery" ledger (today: WeChat). A channel
+      // without one answers `undefined` → 404, never "nothing pending".
+      httpApiServer.setPendingDeliveriesProvider((channelId, peer) => {
+        const channel = service.getChannel(channelId);
+        return channel?.listPendingDeliveries ? channel.listPendingDeliveries(peer) : undefined;
+      });
+
       // Issue #4279: wire REST /api/send-message to the channel's sendMessage
       // capability (REST parity with the REST API method).
       httpApiServer.setSendMessageHandler((chatId, text, threadId, mentions) =>

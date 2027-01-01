@@ -16,6 +16,7 @@ import { isTaskQuestionAskRequest, TaskQuestionRequestError, type TaskQuestionHo
  * - `GET /api/temp-chats` — List tracked temporary chats (REST parity with REST API listTempChats; #4279)
  * - `POST /api/push` — Push message to agent (equivalent to push_to_agent)
  * - `POST /api/upload-file` — Upload a local file to a chat by filePath (REST parity with REST API uploadFile; #4279)
+ * - `GET /api/pending-deliveries` — List a channel's generated-but-refused attachments with their delivery status (#5788)
  * - `POST /api/send-message` — Send a text message to a chat (REST parity with REST API sendMessage; #4279)
  * - `POST /api/send-card` — Send a Feishu card to a chat (REST parity with REST API sendCard; #4279)
  * - `POST /api/send-interactive` — Send an interactive card (buttons) to a chat (REST parity with REST API sendInteractive; #4279)
@@ -32,7 +33,7 @@ import { isTaskQuestionAskRequest, TaskQuestionRequestError, type TaskQuestionHo
 
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { createLogger, type TopicGroupMessageEvent, type FeishuCard, type ChannelCapabilities, type ChannelStatus } from '@disclaude/core';
+import { AppError, createLogger, type TopicGroupMessageEvent, type FeishuCard, type ChannelCapabilities, type ChannelStatus, type ChannelPendingDelivery } from '@disclaude/core';
 import { SERVICE_VERSION } from './version.js';
 import type { DeliveryHealth } from './health-types.js';
 import type { WeChatRegistrationHealth } from './channels/wechat/runtime.js';
@@ -182,6 +183,18 @@ export type UploadFileHandler = (
   filePath: string,
   threadId: string | undefined
 ) => Promise<UploadFileResponse>;
+
+/**
+ * Issue #5788 ②: reads one channel's durable "completed, pending delivery"
+ * ledger for GET /api/pending-deliveries. `undefined` = the channel exists
+ * but keeps no such ledger (or no channel has that id); an empty list = it has
+ * a ledger and nothing is pending for the filter — the REST surface keeps the
+ * two apart so "no view" is never read as "nothing pending".
+ */
+export type PendingDeliveriesProvider = (
+  channelId: string,
+  peer: string | undefined
+) => Promise<ChannelPendingDelivery[]> | undefined;
 
 /**
  * Issue #5630: how long a remembered same-key upload success is replayed to
@@ -444,9 +457,16 @@ export class HttpApiServer {
   private wechatRegistrationHealthProvider?: () => WeChatRegistrationHealth;
   private browserIpcStatusProvider?: () => NonNullable<StatusResponse['browserIpc']>;
   private channelCapabilitiesProvider?: (chatId?: string) => ChannelCapabilitySnapshot[];
+  /** Issue #5788 ②: backs GET /api/pending-deliveries. */
+  private pendingDeliveriesProvider?: PendingDeliveriesProvider;
 
   setChannelCapabilitiesProvider(provider: (chatId?: string) => ChannelCapabilitySnapshot[]): void {
     this.channelCapabilitiesProvider = provider;
+  }
+
+  /** Set the reader for GET /api/pending-deliveries (Issue #5788 ②). */
+  setPendingDeliveriesProvider(provider: PendingDeliveriesProvider): void {
+    this.pendingDeliveriesProvider = provider;
   }
   /** Connected SSE clients for topic notifications (Issue #4031) */
   private readonly sseClients = new Set<ServerResponse>();
@@ -749,6 +769,8 @@ export class HttpApiServer {
     this.addRoute('GET', '/api/health/detailed', this.handleDetailedHealth.bind(this));
     // Issue #4279: REST parity with REST API uploadFile.
     this.addRoute('POST', '/api/upload-file', this.handleUploadFile.bind(this));
+    // Issue #5788 ②: query a channel's "completed, pending delivery" ledger.
+    this.addRoute('GET', '/api/pending-deliveries', this.handlePendingDeliveries.bind(this));
     // Issue #4168 (Phase 1, #4279): REST parity with the REST API `ping` method —
     // a token-exempt (GET) health-check endpoint.
     this.addRoute('GET', '/api/ping', this.handlePing.bind(this));
@@ -1323,6 +1345,39 @@ export class HttpApiServer {
    * already readable on the host (exact REST API parity, no transfer needed).
    * Response: `{ ok: true, success, fileKey?, fileType?, fileName?, fileSize? }`.
    */
+  /**
+   * Issue #5788 ②: GET /api/pending-deliveries?channelId=<id>[&peer=<peer>]
+   * lists what the channel recorded as generated-but-refused, so a caller can
+   * tell "not yet delivered" from "delivered". Read-only: it never re-sends.
+   * `channelId` is required (a peer id is only meaningful inside one channel);
+   * an unsupported channel is 404, a missing reader is 503.
+   */
+  private async handlePendingDeliveries(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const query = new URL(req.url ?? '/', `http://${req.headers.host}`).searchParams;
+    const channelId = query.get('channelId')?.trim() || '';
+    const peer = query.get('peer')?.trim() || undefined;
+    if (!channelId) {
+      this.sendJson(res, 400, { ok: false, code: 'channel_required', message: 'channelId query parameter is required' });
+      return;
+    }
+    if (!this.pendingDeliveriesProvider) {
+      this.sendJson(res, 503, { ok: false, message: 'Pending-delivery lookup is unavailable' });
+      return;
+    }
+    try {
+      const deliveries = await this.pendingDeliveriesProvider(channelId, peer);
+      if (deliveries === undefined) {
+        this.sendJson(res, 404, { ok: false, code: 'channel_unsupported', channelId, message: `Channel "${channelId}" has no pending-delivery ledger` });
+        return;
+      }
+      this.sendJson(res, 200, { ok: true, channelId, deliveries });
+    } catch (err) {
+      logger.error({ err, channelId }, 'pending-deliveries handler error');
+      const msg = err instanceof Error ? err.message : 'pending-deliveries lookup failed';
+      this.sendJson(res, 500, { ok: false, message: msg });
+    }
+  }
+
   private async handleUploadFile(
     req: IncomingMessage,
     res: ServerResponse,
@@ -1388,6 +1443,28 @@ export class HttpApiServer {
       );
       this.sendJson(res, 200, { ok: true, ...result });
     } catch (err) {
+      // Issue #5788 ①: a channel's LOCAL attachment-ceiling rejection is a
+      // structured 4xx (413), not a 500. The file never reached the platform,
+      // so the caller gets the published limit and the actual size and can
+      // tell the user "too large" instead of retrying a "server failure".
+      if (err instanceof AppError && err.context?.code === 'attachment_too_large') {
+        const { limitBytes, actualBytes, channel } = err.context as {
+          limitBytes?: number;
+          actualBytes?: number;
+          channel?: string;
+        };
+        logger.warn({ chatId: raw.chatId, limitBytes, actualBytes, channel }, 'uploadFile rejected: attachment too large');
+        this.sendJson(res, 413, {
+          ok: false,
+          code: 'attachment_too_large',
+          message: err.message,
+          userMessage: err.userMessage,
+          limitBytes,
+          actualBytes,
+          channel,
+        });
+        return;
+      }
       logger.error({ err, chatId: raw.chatId }, 'uploadFile handler error');
       const msg = err instanceof Error ? err.message : 'uploadFile failed';
       this.sendJson(res, 500, { ok: false, message: msg });
