@@ -1754,7 +1754,7 @@ export class MessageHandler {
           await this.callbacks.sendMessage({
             chatId: chat_id,
             type: 'text',
-            text: '当前操作未注册或暂时不可用，请让 agent 确认鉴权操作名称。',
+            text: '当前操作未注册或暂时不可用，请让 agent 确认私密输入操作名称。',
           });
         }
         return;

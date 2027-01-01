@@ -131,7 +131,7 @@ describe('private input end-to-end resume simulation (#5411)', () => {
     ]);
     expect(JSON.stringify(resumed)).not.toContain('simulated-private-value');
     // Acceptance 2: the card's terminal status shows success, not a failure.
-    expect(cardUpdates.at(-1)?.status).toBe('本次鉴权操作已完成。');
+    expect(cardUpdates.at(-1)?.status).toBe('私密输入已提交，本次关联操作已完成。');
   });
 
   it('returns a distinguishable failure status when the consumer exits nonzero', async () => {
@@ -161,7 +161,7 @@ describe('private input end-to-end resume simulation (#5411)', () => {
     expect(resumed).toEqual([
       { chatId: 'oc_chat', message: expect.stringMatching(/failed$/) },
     ]);
-    expect(cardUpdates.at(-1)?.status).toBe('本次鉴权操作未完成，请稍后重新发起。');
+    expect(cardUpdates.at(-1)?.status).toBe('私密输入已提交，本次关联操作未成功完成，请查看后续处理结果。');
     expect(JSON.stringify(resumed) + cardUpdates.at(-1)?.status).not.toContain('simulated-private-value');
   });
 });
