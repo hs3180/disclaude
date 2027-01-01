@@ -440,7 +440,7 @@ export class HttpApiServer {
   private listTempChatsHandler?: ListTempChatsHandler;
 
   /** Issue #5603: structured read-only chat history provider. */
-  private historyQueryHandler?: (options: { chatId: string; days?: number; limit?: number }) => Promise<unknown>;
+  private historyQueryHandler?: (options: { chatId: string; days?: number; limit?: number; backfill?: boolean }) => Promise<unknown>;
   /** Issue #5763: read-only occurrence ledger lookup (`GET /api/schedule/occurrences`). */
   private occurrenceQueryHandler?: (query: { taskId: string; at: string }) => Promise<unknown>;
   /** T-089 rework (#5197): research doc comment watch session controller. */
@@ -818,7 +818,7 @@ export class HttpApiServer {
   }
 
   /** Issue #5603: structured read-only chat history provider. */
-  setHistoryQueryHandler(handler: (options: { chatId: string; days?: number; limit?: number }) => Promise<unknown>): void {
+  setHistoryQueryHandler(handler: (options: { chatId: string; days?: number; limit?: number; backfill?: boolean }) => Promise<unknown>): void {
     this.historyQueryHandler = handler;
   }
 
@@ -879,11 +879,14 @@ export class HttpApiServer {
     }
     const days = Number.parseInt(url.searchParams.get('days') ?? '', 10);
     const limit = Number.parseInt(url.searchParams.get('limit') ?? '', 10);
+    // Issue #5771: `backfill=1` asks for the channel-listed messages missing locally.
+    const backfill = url.searchParams.get('backfill');
     try {
       const result = await this.historyQueryHandler({
         chatId,
         ...(Number.isInteger(days) && days > 0 ? { days } : {}),
         ...(Number.isInteger(limit) && limit > 0 ? { limit } : {}),
+        ...(backfill === '1' || backfill === 'true' ? { backfill: true } : {}),
       });
       this.sendJson(res, 200, { ok: true, ...result as object });
     } catch (err) {
