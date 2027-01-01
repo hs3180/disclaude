@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { devNull } from 'node:os';
+import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
-import { browserAgentEnv, resolveBrowserRuntimePath } from './browser-env.js';
+import { browserAgentEnv, browserRuntimeRoot, resolveBrowserRuntimePath } from './browser-env.js';
 import { buildSdkEnv } from './sdk.js';
 afterEach(() => vi.unstubAllEnvs());
 describe('coordinated browser environment', () => {
@@ -62,6 +63,25 @@ describe('coordinated browser environment', () => {
       PATH: '/usr/bin',
     });
     expect(env.DISCLAUDE_BROWSER_RUNTIME).toBe('/tmp/service-owned-runtime.json');
+  });
+});
+
+describe('runtime manifest root off /tmp on macOS (#5805 request 3)', () => {
+  it('falls back to a stable private directory on darwin and keeps other platforms on /tmp', () => {
+    const env = { HOME: '/home/tester', DISCLAUDE_CONFIG_PATH: '/home/tester/.disclaude/disclaude.config.yaml' };
+    const stable = join('/home/tester', '.local', 'share', 'disclaude', 'run');
+    expect(browserRuntimeRoot(env, 'darwin')).toBe(stable);
+    expect(browserRuntimeRoot(env, 'linux')).toBe('/tmp');
+    expect(browserRuntimeRoot({ HOME: '/home/tester' }, 'darwin')).toBe(stable); // default config path
+    expect(browserRuntimeRoot({ ...env, XDG_RUNTIME_DIR: '/run/user/501' }, 'darwin')).toBe('/run/user/501');
+    expect(browserRuntimeRoot({ ...env, XDG_RUNTIME_DIR: '/run/user/501' }, 'linux')).toBe('/run/user/501');
+    // A relative XDG_RUNTIME_DIR is never trusted as a root.
+    expect(browserRuntimeRoot({ ...env, XDG_RUNTIME_DIR: 'relative' }, 'darwin')).toBe(stable);
+    const id = createHash('sha256').update(`${process.getuid?.() ?? 'user'}\0${env.DISCLAUDE_CONFIG_PATH}`).digest('hex').slice(0, 16);
+    expect(resolveBrowserRuntimePath(env, 'darwin')).toBe(join(stable, `dcb-${id}`, 'runtime.json'));
+    expect(resolveBrowserRuntimePath(env, 'linux')).toBe(join('/tmp', `dcb-${id}`, 'runtime.json'));
+    // The same configuration keeps its identity across the root move.
+    expect(resolveBrowserRuntimePath(env, 'darwin').split('/').pop()).toBe('runtime.json');
   });
 });
 
