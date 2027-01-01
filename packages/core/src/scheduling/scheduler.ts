@@ -451,6 +451,17 @@ const OUTBOUND_DELIVERY_MEMORY_LIMIT = 4096;
 const DEFAULT_OUTBOUND_DELIVERY_TIMEOUT_MS = 60 * 1000;
 
 /**
+ * Issue #5763 × #5777: the terminal ledger facts of one fixed-text tick — what
+ * `executeTask` writes to the occurrence ledger once the dedicated outbound
+ * lane settles. Status and delivery use the same vocabulary as prompt and
+ * command ticks, so restart reconciliation reads one ledger for every lane.
+ * `undefined` means the lane learned nothing new about the occurrence (a
+ * duplicate tick, or a reservation another process left in flight): the
+ * ledger's prior record stands and is never downgraded.
+ */
+type FixedTextTickOutcome = Pick<OccurrenceRecord, 'status' | 'delivery'> & { evidence: string };
+
+/**
  * Issue #5777: result of the lane's bounded wait on the transport promise.
  * `timed-out` means the lane stopped waiting — NOT that the transport failed.
  */
@@ -1060,13 +1071,18 @@ ${task.prompt ?? ''}`;
    * and never a resend. Pre-transport skips that follow the user's intent
    * (disabled, removed, definition changed, cancelled by stop) only log.
    */
-  private async executeFixedTextDelivery(task: ScheduledTask, scheduledFor: Date): Promise<void> {
+  private async executeFixedTextDelivery(task: ScheduledTask, scheduledFor: Date): Promise<FixedTextTickOutcome | undefined> {
+    // Issue #5763: every exit names its ledger facts; `unattempted` covers each
+    // pre-transport admission failure with its own reason as evidence.
+    const unattempted = (reason: string): FixedTextTickOutcome => ({
+      status: 'skipped', evidence: `fixed-text-${reason}`, delivery: 'not-applicable',
+    });
     if (this.activeOutboundDeliveries.has(task.id)) {
       logger.info(
         { taskId: task.id, name: task.name, outcome: 'unattempted', reason: 'delivery-in-progress' },
         'Fixed-text delivery skipped - previous delivery still in progress'
       );
-      return;
+      return unattempted('delivery-in-progress');
     }
     this.activeOutboundDeliveries.set(task.id, task.chatId);
     const deliveryGeneration = this.commandStopGeneration;
@@ -1089,7 +1105,7 @@ ${task.prompt ?? ''}`;
           { err: error, taskId: task.id, name: task.name, outcome: 'unattempted', reason: 'schedule-read-failed' },
           'Fixed-text delivery skipped - failed to re-read the schedule'
         );
-        return;
+        return unattempted('schedule-read-failed');
       }
       if (!current) {
         logger.info(
@@ -1097,18 +1113,19 @@ ${task.prompt ?? ''}`;
           'Task file no longer exists, removing stale cron job'
         );
         this.removeTask(task.id);
-        return;
+        return unattempted('schedule-removed');
       }
-      const skipped = (reason: string): void => {
+      const skipped = (reason: string): FixedTextTickOutcome => {
         logger.info(
           { taskId: task.id, name: task.name, occurrenceKey, outcome: 'unattempted', reason },
           'Fixed-text delivery skipped before the transport call'
         );
+        return unattempted(reason);
       };
-      if (!current.enabled) { skipped('schedule-disabled'); return; }
-      if (current.text !== task.text || current.chatId !== task.chatId) { skipped('definition-changed'); return; }
-      if (!current.chatId || !current.text) { skipped('definition-invalid'); return; }
-      if (deliveryGeneration !== this.commandStopGeneration) { skipped('cancelled-before-send'); return; }
+      if (!current.enabled) { return skipped('schedule-disabled'); }
+      if (current.text !== task.text || current.chatId !== task.chatId) { return skipped('definition-changed'); }
+      if (!current.chatId || !current.text) { return skipped('definition-invalid'); }
+      if (deliveryGeneration !== this.commandStopGeneration) { return skipped('cancelled-before-send'); }
 
       // Issue #5777: reserve the occurrence right before the transport call.
       // An occurrence is attempted at most once: a duplicate tick, a hot
@@ -1120,7 +1137,7 @@ ${task.prompt ?? ''}`;
           'Fixed-text delivery skipped - the occurrence reservation could not be persisted'
         );
         await this.alertFixedTextOutcome(task, current.chatId, occurrenceKey, 'unattempted', '发生记录写入失败，正文未尝试');
-        return;
+        return unattempted('reservation-persist-failed');
       }
       if (reservation.kind !== 'reserved') {
         logger.info(
@@ -1133,13 +1150,13 @@ ${task.prompt ?? ''}`;
           },
           'Fixed-text delivery not attempted - the occurrence is in progress or already recorded'
         );
-        return;
+        // Issue #5763: nothing new about this occurrence — keep its prior record.
+        return undefined;
       }
       // stop() may have been requested while the reservation was being written.
       if (deliveryGeneration !== this.commandStopGeneration) {
         await this.settleOutboundOccurrence(task.id, occurrenceKey, 'unattempted', { reason: 'cancelled-before-send' });
-        skipped('cancelled-before-send');
-        return;
+        return skipped('cancelled-before-send');
       }
 
       try {
@@ -1172,7 +1189,7 @@ ${task.prompt ?? ''}`;
             `等待 ${outcome.timeoutMs}ms 后未收到传输应答，投递结果未知`,
           );
           this.observeLateOutboundAnswer(task, occurrenceKey, transport);
-          return;
+          return { status: 'unknown', evidence: 'fixed-text-transport-timeout', delivery: 'unknown' };
         }
         const { messageId } = outcome;
         const transportMessageId = typeof messageId === 'string' ? messageId : undefined;
@@ -1191,6 +1208,7 @@ ${task.prompt ?? ''}`;
         // must not turn an accepted delivery into a counted rejection.
         await this.settleOutboundOccurrence(task.id, occurrenceKey, 'accepted', { messageId: transportMessageId });
         await this.settleFailureStreak(task.id, true);
+        return { status: 'completed', evidence: 'fixed-text-accepted', delivery: 'sent' };
       } catch (error) {
         const reason = error instanceof Error ? error.name : 'UnknownError';
         await this.settleOutboundOccurrence(task.id, occurrenceKey, 'rejected', { reason });
@@ -1200,6 +1218,9 @@ ${task.prompt ?? ''}`;
           'Fixed-text delivery rejected by the transport'
         );
         await this.alertFixedTextOutcome(task, current.chatId, occurrenceKey, 'rejected', `传输拒绝(${reason})`);
+        // Issue #5763: the rejection's ledger facts are returned after the
+        // operator alert; a throwing alert is caught by executeTask's finally.
+        return { status: 'failed', evidence: `fixed-text-rejected:${reason}`, delivery: 'failed' };
       }
     } finally {
       this.activeOutboundDeliveries.delete(task.id);
@@ -1435,7 +1456,17 @@ ${task.prompt ?? ''}`;
     // the isChatBusy gate below (which protect in-flight conversations) do not
     // apply to it; prompt/command schedules keep the unchanged admission rules.
     if (task.text !== undefined) {
-      await this.executeFixedTextDelivery(task, tickedAt);
+      // Issue #5763: the lane settles under the same fire-instant identity
+      // (`tick`) as every other tick of this task, so restart reconciliation
+      // never reads a delivered fixed-text occurrence back as missed/unknown.
+      // Written in `finally`: the ledger must not change the exception path,
+      // and a lane that throws still leaves an honest `failed` record.
+      let outcome: FixedTextTickOutcome | undefined = { status: 'failed', evidence: 'fixed-text-lane-threw', delivery: 'not-applicable' };
+      try {
+        outcome = await this.executeFixedTextDelivery(task, tickedAt);
+      } finally {
+        if (outcome) { this.recordOccurrence(task, tick, outcome.status, outcome.evidence, outcome.delivery); }
+      }
       return;
     }
 

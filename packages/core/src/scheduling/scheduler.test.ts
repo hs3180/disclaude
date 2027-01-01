@@ -2986,6 +2986,70 @@ describe('Scheduler', () => {
       expect(record).toMatchObject({ status: 'completed', scheduledFor: '2026-11-25T00:24:00.000Z', scheduledForLocal: 'unknown', timezone: 'Asia/Shanghai' });
     });
 
+    describe('fixed-text outbound lane (Issue #5777 integration, rework 1)', () => {
+      const fixedLedgerTask = (): ScheduledTask => ({ ...ledgerTask(), chatId: 'oc_ledger', text: 'Standup in 10 minutes' });
+      const wireFixed = (task = fixedLedgerTask()) => {
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        return withLedger(task);
+      };
+
+      it('a delivered fixed-text tick is completed + delivery sent under the same fire instant as prompt ticks', async () => {
+        mockCallbacks.isChatBusy = () => true; // the lane ignores the gate; the ledger still records the tick
+        const s = wireFixed();
+        fire(s);
+        await vi.waitFor(() => expect(recorded()).resolves.toMatchObject({
+          status: 'completed', evidence: 'fixed-text-accepted', delivery: 'sent',
+          taskId: 'tick-ledger', scheduledFor, timezone: 'Asia/Shanghai', cron: '* * * * *',
+        }));
+        expect(mockRouterAsMock.route).not.toHaveBeenCalled();
+        expect([...(await store.all()).keys()]).toEqual([`tick-ledger@${scheduledFor}`]);
+      });
+
+      it('a rejected fixed-text transport is failed + delivery failed, naming the transport error', async () => {
+        vi.mocked(mockCallbacks.sendMessage).mockRejectedValueOnce(new TypeError('feishu down'));
+        const s = wireFixed();
+        fire(s);
+        await vi.waitFor(() => expect(recorded()).resolves.toMatchObject({
+          status: 'failed', evidence: 'fixed-text-rejected:TypeError', delivery: 'failed',
+        }));
+      });
+
+      it('a hung fixed-text transport is unknown + delivery unknown — not failed, never resent', async () => {
+        vi.mocked(mockCallbacks.sendMessage).mockImplementationOnce(() => new Promise<string | void>(() => {}));
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(fixedLedgerTask());
+        const s = new Scheduler({
+          scheduleManager: mockScheduleManager, callbacks: mockCallbacks, inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory, occurrenceStore: store, outboundDeliveryTimeoutMs: 100,
+        });
+        s.addTask(fixedLedgerTask());
+        fire(s);
+        await vi.waitFor(() => expect(recorded()).resolves.toMatchObject({
+          status: 'unknown', evidence: 'fixed-text-transport-timeout', delivery: 'unknown',
+        }), { timeout: 3000 });
+        expect(vi.mocked(mockCallbacks.sendMessage).mock.calls.filter(([, text]) => text === 'Standup in 10 minutes')).toHaveLength(1);
+      });
+
+      it('a tick whose schedule was disabled before the lane ran is skipped with the lane reason, body unattempted', async () => {
+        const s = wireFixed(); // the job was registered while enabled…
+        vi.mocked(mockScheduleManager.get).mockResolvedValue({ ...fixedLedgerTask(), enabled: false }); // …the lane re-reads it disabled
+        fire(s);
+        await vi.waitFor(() => expect(recorded()).resolves.toMatchObject({
+          status: 'skipped', evidence: 'fixed-text-schedule-disabled', delivery: 'not-applicable',
+        }));
+        expect(mockCallbacks.sendMessage).not.toHaveBeenCalled();
+      });
+
+      it('a duplicate tick of a delivered occurrence does not downgrade its completed record', async () => {
+        const s = wireFixed();
+        fire(s);
+        await vi.waitFor(() => expect(recorded()).resolves.toMatchObject({ status: 'completed', evidence: 'fixed-text-accepted' }));
+        fire(s); // same fire instant: the lane finds the occurrence already settled
+        await flushPending();
+        expect(await recorded()).toMatchObject({ status: 'completed', evidence: 'fixed-text-accepted', delivery: 'sent' });
+        expect(vi.mocked(mockCallbacks.sendMessage).mock.calls.filter(([, text]) => text === 'Standup in 10 minutes')).toHaveLength(1);
+      });
+    });
+
     it('getOccurrence answers by task ID and an offset-carrying instant; without a ledger it is undefined', async () => {
       const s = withLedger();
       await s.start(); // records this lifetime's startedAt — the classification bracket
