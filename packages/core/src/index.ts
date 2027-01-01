@@ -271,6 +271,13 @@ export {
   type FixedTextDeliveryStoreOptions,
   type ReservationResult,
   type SettledDeliveryState,
+  // Issue #5763: occurrence ledger (restart-straddled occurrences)
+  OccurrenceStore,
+  type OccurrenceStoreOptions,
+  classifyOccurrence,
+  type OccurrenceRecord,
+  type OccurrenceStatus,
+  type OccurrenceDelivery,
   // Issue #2947: Bot group chat mapping
   BotChatMappingStore,
   makeMappingKey,

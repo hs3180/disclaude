@@ -78,6 +78,47 @@ describe('MentionDetector', () => {
       });
     });
 
+    it('reports hasBotInfo only after a lookup resolved an identity (Issue #5794)', async () => {
+      expect(detector.hasBotInfo()).toBe(false);
+      const client = createMockClient({ bot: {}, code: 0 });
+      detector.setClient(client);
+      await detector.fetchBotInfo();
+      expect(detector.hasBotInfo()).toBe(false);
+
+      // A later lookup (e.g. after DNS recovered) can still succeed.
+      const recovered = createMockClient({ bot: { open_id: 'ou_recovered', app_id: 'cli_recovered' } });
+      detector.setClient(recovered);
+      await detector.fetchBotInfo();
+      expect(detector.hasBotInfo()).toBe(true);
+      expect(detector.getBotInfo()).toEqual({ open_id: 'ou_recovered', app_id: 'cli_recovered' });
+    });
+
+    it('shares one request between concurrent fetchBotInfo calls (Issue #5794)', async () => {
+      let resolveRequest: (value: unknown) => void = () => {};
+      const request = vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveRequest = resolve;
+          })
+      );
+      detector.setClient({ request } as unknown as import('@larksuiteoapi/node-sdk').Client);
+
+      const first = detector.fetchBotInfo();
+      const second = detector.fetchBotInfo();
+      const third = detector.fetchBotInfo();
+      resolveRequest({ bot: { open_id: 'ou_shared', app_id: 'cli_shared' } });
+      await Promise.all([first, second, third]);
+
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(detector.getBotInfo()).toEqual({ open_id: 'ou_shared', app_id: 'cli_shared' });
+
+      // The in-flight slot is released so a later call issues a fresh request.
+      const fourth = detector.fetchBotInfo();
+      expect(request).toHaveBeenCalledTimes(2);
+      resolveRequest({ bot: { open_id: 'ou_shared', app_id: 'cli_shared' } });
+      await fourth;
+    });
+
     it('should warn and not set botInfo when client is not initialized', async () => {
       // No client set
       await detector.fetchBotInfo();

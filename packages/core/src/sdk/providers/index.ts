@@ -29,3 +29,7 @@ export type { DshSessionPoolOptions, DshTransportFactory } from './deepseek/dsh-
 // Issue #5006: optional mini-swe-agent backend (headless CLI subprocess).
 export { MiniSweAgentProvider, MINI_DEFAULT_BINARY, MINI_DEFAULT_TIMEOUT_MS } from './miniswe/index.js';
 export type { MiniSweAgentProviderOptions } from './miniswe/index.js';
+
+// Issue #5807: Antigravity CLI (agy) backend — real TUI over pty + headless fallback.
+export { AgyAgentProvider } from './agy/index.js';
+export type { AgyAgentProviderOptions } from './agy/index.js';

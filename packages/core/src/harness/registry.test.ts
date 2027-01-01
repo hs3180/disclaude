@@ -19,6 +19,7 @@ describe('resolveHarnessId', () => {
     expect(resolveHarnessId(' pi ')).toBe('pi');
     expect(resolveHarnessId('Codex')).toBe('codex');
     expect(resolveHarnessId('DSH')).toBe('dsh');
+    expect(resolveHarnessId('agy')).toBe('agy');
   });
 
   it('no longer maps the deepseek alias to dsh', () => {
@@ -34,19 +35,19 @@ describe('resolveHarnessId', () => {
 });
 
 describe('harness catalog invariants', () => {
-  it('covers exactly claude, pi, codex and dsh', () => {
-    expect(HARNESS_IDS).toEqual(['claude', 'pi', 'codex', 'dsh']);
+  it('covers exactly claude, pi, codex, dsh and agy', () => {
+    expect(HARNESS_IDS).toEqual(['claude', 'pi', 'codex', 'dsh', 'agy']);
   });
 
   it('gives every harness a documented install target, packages and version source', () => {
     for (const id of HARNESS_IDS) {
       const entry = harnessCatalog(id);
-      expect(['path-cli', 'node-modules']).toContain(entry.installTarget);
+      expect(['path-cli', 'node-modules', 'script']).toContain(entry.installTarget);
       expect(entry.packages.length).toBeGreaterThan(0);
       expect(entry.versionSource).toBeTruthy();
       expect(entry.docs).toMatch(/^docs\//);
       expect(entry.auth.nextStep).toBeTruthy();
-      if (entry.installTarget === 'path-cli') {
+      if (entry.installTarget === 'path-cli' || entry.installTarget === 'script') {
         expect(entry.binaries.length).toBe(1);
         expect(entry.pinnedVersion ?? id).toBeTruthy();
         if (id !== 'claude') {
