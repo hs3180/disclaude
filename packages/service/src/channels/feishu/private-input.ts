@@ -4,11 +4,26 @@ type Send = (message: { chatId: string; type: string; text?: string; card?: Reco
 export type UpdatePrivateCard = (cardId: string, card: Record<string, unknown>) => Promise<void>;
 export const PRIVATE_INPUT_EXPIRED = '表单无效、已过期或已使用（服务重启后亦失效），请重新发起。';
 
-/** Terminal card status per consumed outcome; used ≠ expired (#5489). */
+/** Terminal card status per consumed outcome; used ≠ expired (#5489).
+ * Generic workflow wording (#5784): the consumer's outcome is not an auth
+ * verdict. `failed` means the input was consumed and the associated operation
+ * did not finish successfully — typically after the credential itself was
+ * accepted — so it must not read as a rejected credential or invite a
+ * resubmission. Card and chat notification share this text.
+ *
+ * `denied` is never produced by the core action boundary itself
+ * (action-bound-input.ts only maps a consumer's own `'denied'` return through;
+ * private-process-action.ts yields succeeded/failed) — the wording exists for
+ * that pass-through case and is not a claim that the core denies credentials.
+ * The `failed` text points at follow-up results because #5411's notifier
+ * delivers `private input <id> failed` to the waiting session
+ * (private-workflows.ts submit → setPrivateWorkflowNotifier), which is what
+ * follows up; tests/e2e/private-input-resume.test.ts covers that delivery.
+ */
 export function privateInputStatusText(outcome: 'succeeded' | 'denied' | 'failed'): string {
-  return outcome === 'succeeded' ? '本次鉴权操作已完成。'
-    : outcome === 'denied' ? '本次鉴权操作未获授权，请检查所需权限。'
-      : '本次鉴权操作未完成，请稍后重新发起。';
+  return outcome === 'succeeded' ? '私密输入已提交，本次关联操作已完成。'
+    : outcome === 'denied' ? '本次私密操作未获授权，关联操作未执行，请检查所需权限。'
+      : '私密输入已提交，本次关联操作未成功完成，请查看后续处理结果。';
 }
 
 function statusCard(text: string): Record<string, unknown> {
