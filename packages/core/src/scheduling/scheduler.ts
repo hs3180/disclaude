@@ -93,6 +93,50 @@ function formatTimeout(ms: number): string {
 const DEFAULT_TASK_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 
 /**
+ * Issue #5793: how long executeTask waits for the ⏰ start notice before the
+ * task body (prompt routing / command runner) starts. Overridable per
+ * Scheduler via `startNoticeBudgetMs`.
+ *
+ * The start notice is informational (#5656); its only functional yield is the
+ * platform reply root the prompt is threaded under (#5366). Awaiting it
+ * unbounded let a slow channel request hold an already-admitted task for the
+ * whole channel timeout (~30s observed on v0.6.29) before routing. This budget
+ * is deliberately independent of that channel timeout: a notice that has not
+ * settled in time is abandoned — the task starts with the existing empty-root
+ * semantics — and its late result is logged, never applied (#507: no re-POST).
+ * Two seconds covers a healthy platform round trip while keeping the delay
+ * imperceptible; it is not a delivery guarantee.
+ */
+const DEFAULT_START_NOTICE_BUDGET_MS = 2_000;
+
+/**
+ * Issue #5793: wait for `promise` for at most `budgetMs`. Resolves
+ * `{ settled: true, value }` when the promise wins, `{ settled: false }` when
+ * the budget elapses first. `promise` itself keeps running — a caller that
+ * abandons it must still observe its late result (see
+ * {@link Scheduler.sendInformationalNotification}). A rejection from `promise`
+ * propagates unchanged.
+ */
+async function settleWithin<T>(
+  promise: Promise<T>,
+  budgetMs: number,
+): Promise<{ settled: true; value: T } | { settled: false }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise.then((value) => ({ settled: true as const, value })),
+      new Promise<{ settled: false }>((resolve) => {
+        timer = setTimeout(() => resolve({ settled: false }), budgetMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/**
  * Issue #4648: alert threshold — a scheduled task failing this many times in
  * a row emits an error-level structured log carrying
  * `scheduleConsecutiveFailures`, so chronic silent failures (the 38-day
@@ -401,6 +445,12 @@ export interface SchedulerOptions {
   /** Direct runner for command schedules; defaults to /bin/sh -c. */
   commandRunner?: CommandRunner;
   /**
+   * Issue #5793: how long a task waits for its ⏰ start notice before the
+   * body starts (default {@link DEFAULT_START_NOTICE_BUDGET_MS}). Independent
+   * of the channel's own request timeout; unset = default.
+   */
+  startNoticeBudgetMs?: number;
+  /**
    * Issue #5763: occurrence ledger. When wired, {@link Scheduler.start} records
    * this lifetime's start and reconciles occurrences the previous lifetime may
    * have straddled (provable-missed vs unknown), and {@link Scheduler.stop}
@@ -440,6 +490,8 @@ export class Scheduler {
   /** Issue #4218 (fix A): injectable job factory; undefined → real CronJob. */
   private jobFactory?: SchedulerJobFactory;
   private commandRunner: CommandRunner;
+  /** Issue #5793: wait budget for the ⏰ start notice before the task body starts. */
+  private readonly startNoticeBudgetMs: number;
   /** Every admitted command owns its cancellation controller. */
   private activeCommandControllers = new Map<string, Set<AbortController>>();
   /** Stop barrier captured before preflight awaits; explicit later executions remain supported. */
@@ -492,6 +544,7 @@ export class Scheduler {
     this.jobFactory = options.jobFactory;
     this.failureStore = options.failureStore;
     this.commandRunner = options.commandRunner ?? defaultCommandRunner;
+    this.startNoticeBudgetMs = options.startNoticeBudgetMs ?? DEFAULT_START_NOTICE_BUDGET_MS;
     this.occurrenceStore = options.occurrenceStore;
     logger.info('Scheduler created');
   }
@@ -837,27 +890,74 @@ export class Scheduler {
    * retried elsewhere either, because a retry after a slow success would
    * double-deliver. One attempt, warn on failure, return undefined so the
    * caller can fall back (e.g. no reply root).
+   *
+   * Issue #5793: `budgetMs` (the two ⏰ start notices pass
+   * {@link startNoticeBudgetMs}) bounds how long the CALLER waits for the
+   * channel. The channel request keeps its own, much longer timeout; when it
+   * has not settled within the budget this resolves `undefined` at once and
+   * the task starts with the existing empty-root semantics. The in-flight
+   * attempt is then observed for diagnostics only — a late reply root is
+   * logged, never applied (no re-route, no topic change, no re-POST). Terminal
+   * notices (cooldown skip, misconfiguration) pass no budget: nothing
+   * downstream is waiting on them.
    */
   private async sendInformationalNotification(
     task: ScheduledTask,
     message: string,
     /**
-     * Issue #5763: reports whether the channel accepted the notice. Only the
-     * caller's ledger `delivery` field depends on it — never the task's
-     * execution path, which stays best-effort (#5656).
+     * Issue #5763: reports the channel outcome for the caller's ledger
+     * `delivery` field — `unknown` while a budgeted notice is still in
+     * flight, then `sent`/`failed` once it settles (if that happens before
+     * the record is written). Never affects the task's execution path, which
+     * stays best-effort (#5656).
      */
-    onDelivery?: (delivered: boolean) => void,
+    onDelivery?: (delivery: OccurrenceDelivery) => void,
+    budgetMs?: number,
+  ): Promise<string | undefined> {
+    const attempt = this.deliverInformationalNotification(task, message, onDelivery);
+    if (budgetMs === undefined) {
+      return attempt;
+    }
+    const outcome = await settleWithin(attempt, budgetMs);
+    if (outcome.settled) {
+      return outcome.value;
+    }
+    logger.warn(
+      { taskId: task.id, name: task.name, chatId: task.chatId, budgetMs },
+      'Start notice did not settle within its budget — task starts without a reply root (late result is logged, not applied)'
+    );
+    onDelivery?.('unknown');
+    void attempt.then(
+      (messageId) => logger.info(
+        { taskId: task.id, name: task.name, chatId: task.chatId, budgetMs, messageId },
+        'Late start notice settled after its budget (diagnostic only — result not applied)',
+      ),
+      // deliverInformationalNotification catches its own errors; this handler
+      // only guards a future change against an unhandledRejection.
+      (error) => logger.warn(
+        { err: error, taskId: task.id, name: task.name, chatId: task.chatId, budgetMs },
+        'Late start notice failed after its budget (diagnostic only)',
+      ),
+    );
+    return undefined;
+  }
+
+  /** One channel attempt; never rejects. Resolves the platform message id when one was returned. */
+  private async deliverInformationalNotification(
+    task: ScheduledTask,
+    message: string,
+    onDelivery?: (delivery: OccurrenceDelivery) => void,
   ): Promise<string | undefined> {
     try {
       const messageId = await this.callbacks.sendMessage(task.chatId, message);
-      onDelivery?.(true);
+      onDelivery?.('sent');
       return typeof messageId === 'string' ? messageId : undefined;
     } catch (error) {
       logger.warn(
         { err: error, taskId: task.id, name: task.name, chatId: task.chatId },
         'Failed to send informational notification for scheduled task (best-effort — task execution continues)'
       );
-      onDelivery?.(false);
+      onDelivery?.('failed');
       return undefined;
     }
   }
@@ -978,7 +1078,9 @@ ${task.prompt ?? ''}`;
     // scheduler itself sent for this occurrence (⏰ start, ⏱️ timeout, ❌
     // failure). The agent's reply body is not delivered here (#5756).
     let delivery: OccurrenceDelivery = 'not-applicable';
-    const trackDelivery = (delivered: boolean): void => { delivery = delivered ? 'sent' : 'failed'; };
+    // Issue #5763/#5793: `unknown` while a budgeted start notice is still in
+    // flight, `sent`/`failed` once the channel answered.
+    const trackDelivery = (outcome: OccurrenceDelivery): void => { delivery = outcome; };
 
     // Issue #869: Check cooldown period first
     if (task.cooldownPeriod && this.cooldownManager) {
@@ -1109,7 +1211,13 @@ ${task.prompt ?? ''}`;
           }
           // Issue #5656: informational start notice — best-effort, the
           // command must still execute if the channel is briefly down.
-          await this.sendInformationalNotification(task, `⏰ 定时任务「${task.name}」开始执行命令...`, trackDelivery);
+          // Issue #5793: bounded wait, so a slow channel cannot hold the
+          // command for its whole request timeout. The cancellation check
+          // below still runs after the budget: a stop() during the wait
+          // cancels here and the late notice never opens the command.
+          await this.sendInformationalNotification(
+            task, `⏰ 定时任务「${task.name}」开始执行命令...`, trackDelivery, this.startNoticeBudgetMs,
+          );
           if (controller.signal.aborted || commandExecutionGeneration !== this.commandStopGeneration) {
             throw new CommandCancelledError();
           }
@@ -1181,10 +1289,14 @@ ${task.prompt ?? ''}`;
       // the task never routed, the whole run was lost, and it was counted as
       // a consecutive failure toward the chronic alert. No retry (#507):
       // fail once, warn, keep routing without a reply root.
+      // Issue #5793: the wait is bounded by startNoticeBudgetMs — a real root
+      // returned in time is still threaded under (#5366); past the budget the
+      // prompt routes with the empty root instead of waiting out the channel.
       const startMessageId = await this.sendInformationalNotification(
         task,
         `⏰ 定时任务「${task.name}」开始执行...`,
         trackDelivery,
+        this.startNoticeBudgetMs,
       );
 
       {
@@ -1343,9 +1455,9 @@ ${task.prompt ?? ''}`;
             `⏱️ 定时任务「${task.name}」执行超时 (${formatTimeout(cause.timeoutMs)})，已停止等待` +
               '（agent 轮次可能仍在后台继续）。若该任务确需更长运行时间，请在 SCHEDULE.md 设置 timeoutMs。',
           );
-          trackDelivery(true);
+          trackDelivery('sent');
         } catch (notifyErr) {
-          trackDelivery(false);
+          trackDelivery('failed');
           logger.warn(
             { err: notifyErr, taskId: task.id, chatId: task.chatId },
             'Failed to send timeout notification for scheduled task',
@@ -1406,9 +1518,9 @@ ${task.prompt ?? ''}`;
             }${outcomeContext.runId ? `\nrunId: ${outcomeContext.runId}` : ''
             }${outcomeContext.traceId ? `\ntraceId: ${outcomeContext.traceId}` : ''}`
         );
-        trackDelivery(true);
+        trackDelivery('sent');
       } catch (notifyErr) {
-        trackDelivery(false);
+        trackDelivery('failed');
         logger.warn(
           { err: notifyErr, taskId: task.id, chatId: task.chatId },
           'Failed to send failure notification for scheduled task',

@@ -1624,6 +1624,228 @@ describe('Scheduler', () => {
         ).toBe(true);
       });
     });
+
+    describe('Issue #5793: the ⏰ start notice has its own short budget', () => {
+      /**
+       * The incident (v0.6.29): an admitted task waited ~30s — the channel's
+       * request timeout — for its start notice before the prompt routed / the
+       * command ran. Fix: both start notices are awaited for at most
+       * `startNoticeBudgetMs` (default 2s, independent of the channel
+       * timeout). A root returned in time is threaded under (#5366); a late
+       * result is logged only — the task has already started, once, with the
+       * empty root. Fake clock throughout; the real setTimeout→budget chain
+       * is kept (no mocking of the mechanism under test).
+       */
+      const BUDGET_MS = 2_000;
+
+      /** A channel request the test settles by hand. */
+      function pendingNotice() {
+        let resolve!: (id: string | undefined) => void;
+        let reject!: (error: unknown) => void;
+        const promise = new Promise<string | undefined>((res, rej) => { resolve = res; reject = rej; });
+        return { promise, resolve, reject };
+      }
+
+      /** Fake-timer safe microtask drain (no wall-clock waits, no setImmediate). */
+      const drain = () => vi.advanceTimersByTimeAsync(0);
+
+      const sendTexts = () => vi.mocked(mockCallbacks.sendMessage).mock.calls.map(([, text]) => text);
+      const failures = (id: string) =>
+        (scheduler as unknown as { consecutiveTaskFailures: Map<string, number> }).consecutiveTaskFailures.get(id) ?? 0;
+
+      /** Like expectNoUnhandledRejection, minus setImmediate (fake timers freeze it). */
+      async function expectNoEscapedRejection(run: () => Promise<void>): Promise<void> {
+        const unhandled: unknown[] = [];
+        const onUnhandled = (error: unknown) => unhandled.push(error);
+        process.on('unhandledRejection', onUnhandled);
+        try {
+          await run();
+          await drain();
+          expect(unhandled).toEqual([]);
+        } finally {
+          process.off('unhandledRejection', onUnhandled);
+        }
+      }
+
+      beforeEach(() => { vi.useFakeTimers(); });
+      afterEach(() => { vi.useRealTimers(); });
+
+      it('a root returned within the budget is still threaded under (slow success)', async () => {
+        const notice = pendingNotice();
+        vi.mocked(mockCallbacks.sendMessage).mockReturnValueOnce(notice.promise);
+        scheduler.addTask(createTask({ id: 'notice-in-budget' }));
+
+        await expectNoEscapedRejection(async () => {
+          fireJob(scheduler.getActiveJobs());
+          await vi.advanceTimersByTimeAsync(BUDGET_MS - 1);
+          expect(mockRouterAsMock.route).not.toHaveBeenCalled();
+
+          notice.resolve('om_slow_but_in_time');
+          await drain();
+          expect(mockRouterAsMock.route).toHaveBeenCalledOnce();
+          expect(getRoutedMessage().replyRootId).toBe('om_slow_but_in_time');
+        });
+      });
+
+      it('prompt: a notice still pending at the budget routes once with the empty root; the late root is diagnostic only', async () => {
+        const notice = pendingNotice();
+        vi.mocked(mockCallbacks.sendMessage).mockReturnValueOnce(notice.promise);
+        scheduler.addTask(createTask({ id: 'notice-late' }));
+
+        await expectNoEscapedRejection(async () => {
+          fireJob(scheduler.getActiveJobs());
+          await vi.advanceTimersByTimeAsync(BUDGET_MS - 1);
+          expect(mockRouterAsMock.route).not.toHaveBeenCalled();
+
+          // Budget elapsed while the channel is still pending: the task
+          // starts NOW — once, without a root — instead of at the channel
+          // timeout. (The mock turn resolves at once, so the task may already
+          // be complete here; what matters is that it started within budget.)
+          await vi.advanceTimersByTimeAsync(1);
+          expect(mockRouterAsMock.route).toHaveBeenCalledOnce();
+          expect(getRoutedMessage().replyRootId).toBeNull();
+
+          // The late root changes nothing: same single route, same chosen
+          // topic, no second POST (#507), no failure counted.
+          notice.resolve('om_late_root');
+          await drain();
+          expect(mockRouterAsMock.route).toHaveBeenCalledOnce();
+          expect(getRoutedMessage().replyRootId).toBeNull();
+          expect(vi.mocked(mockCallbacks.sendMessage)).toHaveBeenCalledOnce();
+          expect(failures('notice-late')).toBe(0);
+        });
+      });
+
+      it('prompt: a notice failing after the budget (channel request timeout) is not a task failure', async () => {
+        const notice = pendingNotice();
+        vi.mocked(mockCallbacks.sendMessage).mockReturnValueOnce(notice.promise);
+        scheduler.addTask(createTask({ id: 'notice-late-fail' }));
+
+        await expectNoEscapedRejection(async () => {
+          fireJob(scheduler.getActiveJobs());
+          await vi.advanceTimersByTimeAsync(BUDGET_MS);
+          expect(mockRouterAsMock.route).toHaveBeenCalledOnce();
+
+          notice.reject(new Error('feishu request timed out after 30000ms'));
+          await drain();
+          expect(mockRouterAsMock.route).toHaveBeenCalledOnce();
+          expect(sendTexts().some((text) => text.startsWith('❌'))).toBe(false);
+          expect(failures('notice-late-fail')).toBe(0);
+          expect(vi.mocked(mockCallbacks.sendMessage)).toHaveBeenCalledOnce();
+        });
+      });
+
+      it('command: the runner starts within the budget while the notice is pending, exactly once', async () => {
+        const commandRunner = vi.fn<CommandRunner>().mockResolvedValue({
+          stdout: 'ok', stderr: '', stdoutTruncated: false, stderrTruncated: false,
+        });
+        const notice = pendingNotice();
+        vi.mocked(mockCallbacks.sendMessage).mockReturnValueOnce(notice.promise);
+        const commandScheduler = new Scheduler({
+          scheduleManager: mockScheduleManager, callbacks: mockCallbacks,
+          inputMessageRouter: mockRouter, commandRunner, jobFactory: testJobFactory,
+        });
+        commandScheduler.addTask(createTask({ id: 'notice-cmd-late', prompt: undefined, command: 'echo ok' }));
+
+        await expectNoEscapedRejection(async () => {
+          fireJob(commandScheduler.getActiveJobs());
+          await vi.advanceTimersByTimeAsync(BUDGET_MS - 1);
+          expect(commandRunner).not.toHaveBeenCalled();
+
+          await vi.advanceTimersByTimeAsync(1);
+          expect(commandRunner).toHaveBeenCalledOnce();
+          expect(commandRunner.mock.calls[0]?.[1].signal.aborted).toBe(false);
+
+          notice.resolve('om_late_cmd_root');
+          await drain();
+          expect(commandRunner).toHaveBeenCalledOnce();
+          expect(vi.mocked(mockCallbacks.sendMessage)).toHaveBeenCalledOnce();
+          expect(mockRouterAsMock.route).not.toHaveBeenCalled();
+        });
+      });
+
+      it('command: stop() during a pending start notice cancels before the runner; the late notice never opens it', async () => {
+        const commandRunner = vi.fn<CommandRunner>().mockResolvedValue({
+          stdout: 'ok', stderr: '', stdoutTruncated: false, stderrTruncated: false,
+        });
+        const notice = pendingNotice();
+        vi.mocked(mockCallbacks.sendMessage).mockReturnValueOnce(notice.promise);
+        const commandScheduler = new Scheduler({
+          scheduleManager: mockScheduleManager, callbacks: mockCallbacks,
+          inputMessageRouter: mockRouter, commandRunner, jobFactory: testJobFactory,
+        });
+        commandScheduler.addTask(createTask({ id: 'notice-cmd-stop', prompt: undefined, command: 'echo ok' }));
+
+        await expectNoEscapedRejection(async () => {
+          fireJob(commandScheduler.getActiveJobs());
+          await vi.advanceTimersByTimeAsync(BUDGET_MS / 2);
+          await commandScheduler.stop(0);
+          await vi.advanceTimersByTimeAsync(BUDGET_MS / 2 + 1);
+
+          // The budget elapsed after stop(): the existing cancellation check
+          // still fires before the runner, so the command never opens.
+          expect(commandRunner).not.toHaveBeenCalled();
+          expect(commandScheduler.isTaskRunning('notice-cmd-stop')).toBe(false);
+
+          notice.resolve('om_late_after_stop');
+          await drain();
+          expect(commandRunner).not.toHaveBeenCalled();
+          expect(mockRouterAsMock.route).not.toHaveBeenCalled();
+          expect(sendTexts().some((text) => text.startsWith('❌'))).toBe(false);
+        });
+      });
+
+      it('ledger: delivery is unknown while a budgeted notice is still pending, sent once the late notice lands before the body ends', async () => {
+        // Real timers (the ledger's fs chain must really settle); only Date is
+        // faked so the tick instant — the record key — is deterministic. The
+        // budget is shortened to 10ms so the notice outlives it without faking.
+        vi.useRealTimers();
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2026-11-25T00:30:00Z'));
+        const dir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'sched-notice-budget-'));
+        const store = new OccurrenceStore({ dir });
+        const at = '2026-11-25T00:30:00.000Z';
+        const ledgerScheduler = new Scheduler({
+          scheduleManager: mockScheduleManager, callbacks: mockCallbacks, inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory, occurrenceStore: store, startNoticeBudgetMs: 10,
+        });
+        const pendingBody = () => {
+          let finish!: () => void;
+          const promise = new Promise<void>((resolve) => { finish = resolve; });
+          return { promise, finish };
+        };
+        try {
+          // ① Body finishes while the notice is still pending → `unknown`.
+          let notice = pendingNotice();
+          vi.mocked(mockCallbacks.sendMessage).mockReturnValueOnce(notice.promise);
+          let body = pendingBody();
+          mockRouterAsMock.route.mockReturnValueOnce(body.promise);
+          ledgerScheduler.addTask(createTask({ id: 'notice-ledger-unknown' }));
+          fireJob(ledgerScheduler.getActiveJobs());
+          await vi.waitFor(() => expect(mockRouterAsMock.route).toHaveBeenCalledOnce());
+          body.finish();
+          await vi.waitFor(async () => expect(await store.get('notice-ledger-unknown', at)).toMatchObject({ status: 'completed', delivery: 'unknown' }));
+
+          // ② The late notice lands before the body ends → `sent`.
+          ledgerScheduler.removeTask('notice-ledger-unknown');
+          vi.setSystemTime(new Date('2026-11-25T00:30:00Z'));
+          notice = pendingNotice();
+          vi.mocked(mockCallbacks.sendMessage).mockReturnValueOnce(notice.promise);
+          body = pendingBody();
+          mockRouterAsMock.route.mockReturnValueOnce(body.promise);
+          ledgerScheduler.addTask(createTask({ id: 'notice-ledger-sent' }));
+          fireJob(ledgerScheduler.getActiveJobs());
+          await vi.waitFor(() => expect(mockRouterAsMock.route).toHaveBeenCalledTimes(2));
+          notice.resolve('om_late_ledger_root');
+          await flushPending();
+          body.finish();
+          await vi.waitFor(async () => expect(await store.get('notice-ledger-sent', at)).toMatchObject({ status: 'completed', delivery: 'sent' }));
+        } finally {
+          await ledgerScheduler.stop(0).catch(() => {});
+          await fsPromises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });
+        }
+      });
+    });
   });
 
   describe('executeTask with cooldown', () => {
