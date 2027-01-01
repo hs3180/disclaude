@@ -16,6 +16,7 @@
 import { CronJob } from 'cron';
 import { createLogger } from '../utils/logger.js';
 import { DEFAULT_TIMEZONE } from './scheduled-task.js';
+import { classifyOccurrence, enumerateOccurrences, reconcileStartup, } from './schedule-occurrence.js';
 import { MessageRoutingError } from '../messaging/message-router.js';
 import { TurnSupersededError } from '../messaging/turn-superseded-error.js';
 import { spawn } from 'node:child_process';
@@ -343,6 +344,14 @@ export class Scheduler {
     failureStore;
     /** Deduplicates repeated config alerts until a valid task load or removal. */
     reportedScheduleConfigFailures = new Map();
+    /** Issue #5763: optional file-backed occurrence ledger. */
+    occurrenceStore;
+    /**
+     * Issue #5763: ledger writes are serialized. `OccurrenceStore.put` persists
+     * one temp path per task, so overlapping puts for the same task would race
+     * on it; chaining them keeps `executing` → terminal-state order intact too.
+     */
+    occurrenceWriteChain = Promise.resolve();
     constructor(options) {
         this.scheduleManager = options.scheduleManager;
         this.callbacks = options.callbacks;
@@ -351,11 +360,16 @@ export class Scheduler {
         this.jobFactory = options.jobFactory;
         this.failureStore = options.failureStore;
         this.commandRunner = options.commandRunner ?? defaultCommandRunner;
+        this.occurrenceStore = options.occurrenceStore;
         logger.info('Scheduler created');
     }
     /**
      * Start the scheduler.
      * Loads all enabled tasks and schedules them.
+     *
+     * Issue #5763: the start instant is captured BEFORE the first CronJob exists
+     * (addTask computes the next fire from "now"), then the lifecycle gap left by
+     * the previous lifetime is reconciled — see {@link reconcileOccurrences}.
      */
     async start() {
         if (this.running) {
@@ -363,12 +377,177 @@ export class Scheduler {
             return;
         }
         this.running = true;
+        const startedAt = new Date().toISOString();
         // Load and schedule all enabled tasks
         const tasks = await this.scheduleManager.listEnabled();
         for (const task of tasks) {
             await this.addTask(task);
         }
+        await this.reconcileOccurrences(startedAt, tasks);
         logger.info({ taskCount: this.activeJobs.size }, 'Scheduler started');
+    }
+    /**
+     * Issue #5763: startup reconciliation against the occurrence ledger.
+     *
+     * Evidence is deliberately conservative: the previous stop counts only when
+     * it is not older than the previous start — a lifecycle that ended without a
+     * clean stop (crash, kill, power) leaves a stale `stoppedAt` behind, and
+     * using it would mark occurrences that ran during that lifetime as missed.
+     * Every gap is logged; nothing is re-executed or re-notified.
+     * Ledger failures never block startup.
+     */
+    async reconcileOccurrences(startedAt, tasks) {
+        const store = this.occurrenceStore;
+        if (!store) {
+            return;
+        }
+        try {
+            const evidence = {
+                startedAt,
+                ...this.stopEvidenceFrom(await store.getLifecycle()),
+            };
+            const result = reconcileStartup({ tasks, evidence, records: await store.all() });
+            if (result.additions.length > 0 || result.interrupted.length > 0) {
+                await store.putAll([...result.additions, ...result.interrupted]);
+            }
+            await store.recordStarted(startedAt);
+            for (const gap of result.gaps) {
+                logger.warn({ taskId: gap.taskId, code: gap.code, detail: gap.detail }, 'Schedule occurrence reconciliation: evidence gap');
+            }
+            if (result.additions.length > 0 || result.interrupted.length > 0) {
+                logger.warn({
+                    missed: result.additions.map((r) => ({ taskId: r.taskId, scheduledFor: r.scheduledFor, scheduledForLocal: r.scheduledForLocal })),
+                    interrupted: result.interrupted.map((r) => ({ taskId: r.taskId, scheduledFor: r.scheduledFor })),
+                }, 'Schedule occurrences straddled a service restart: registered (missed/unknown, nothing re-executed)');
+            }
+        }
+        catch (error) {
+            logger.error({ err: error }, 'Schedule occurrence reconciliation failed (scheduler continues)');
+        }
+    }
+    /**
+     * Issue #5763: the persisted `stoppedAt` counts as stop evidence only when
+     * it is not older than the persisted `startedAt` — a lifetime that ended
+     * without a clean stop leaves a stale stop behind, and using it would mark
+     * occurrences that actually ran as missed.
+     */
+    stopEvidenceFrom(lifecycle) {
+        const { stoppedAt } = lifecycle;
+        const stopIsCurrent = stoppedAt !== undefined
+            && (lifecycle.startedAt === undefined || Date.parse(stoppedAt) >= Date.parse(lifecycle.startedAt));
+        return stopIsCurrent ? { previousStoppedAt: stoppedAt } : {};
+    }
+    /**
+     * Issue #5763: read-only lookup of ONE occurrence by task ID and original
+     * scheduled instant. `scheduledFor` may carry an offset (`…+08:00`) — it is
+     * normalized to the UTC instant the ledger keys on. Returns the stored
+     * record when there is one, otherwise the honest derived classification
+     * (`pending` before the instant, `missed` only when both lifecycle
+     * boundaries bracket it, `unknown` otherwise); `undefined` when no ledger
+     * is wired or this lifetime recorded no start. Nothing is written or
+     * re-executed.
+     */
+    async getOccurrence(taskId, scheduledFor) {
+        const store = this.occurrenceStore;
+        if (!store) {
+            return undefined;
+        }
+        const lifecycle = await store.getLifecycle();
+        if (lifecycle.startedAt === undefined) {
+            return undefined;
+        }
+        const instant = new Date(scheduledFor);
+        const normalized = Number.isNaN(instant.getTime()) ? scheduledFor : instant.toISOString();
+        const task = await this.scheduleManager.get(taskId).catch(() => undefined);
+        return classifyOccurrence({
+            taskId,
+            scheduledFor: normalized,
+            ...(task ? { task } : {}),
+            records: await store.all(),
+            evidence: { startedAt: lifecycle.startedAt, ...this.stopEvidenceFrom(lifecycle) },
+        });
+    }
+    /**
+     * Issue #5763: persist the clean-stop instant — the only stop evidence a
+     * later start can rely on. Best-effort: on failure the store logs it and the
+     * next start reports `no-stop-evidence` instead of guessing.
+     */
+    async recordOccurrenceStop() {
+        const store = this.occurrenceStore;
+        if (!store) {
+            return;
+        }
+        try {
+            await store.recordStopped(new Date().toISOString());
+        }
+        catch (error) {
+            logger.error({ err: error }, 'Failed to record scheduler stop (next start will have no stop evidence)');
+        }
+    }
+    /**
+     * Issue #5763: how far back a tick may be attributed to a cron fire instant.
+     * CronJob fires within milliseconds of the instant; the window only tolerates
+     * event-loop lag and clock granularity.
+     */
+    static TICK_ATTRIBUTION_WINDOW_MS = 90_000;
+    /**
+     * Issue #5763: the fire instant a tick belongs to — the latest cron instant
+     * in `(now - 90s, now]` under the task's own timezone (same arithmetic as
+     * the production CronJob, see `enumerateOccurrences`). When no instant
+     * matches (manually fired job, clock jump, definition changed since the job
+     * was registered) the tick cannot be attributed to any instant and is kept
+     * under an `unknown` identity keyed by the observed instant instead — never
+     * silently dropped, never folded into a neighbouring occurrence.
+     */
+    resolveTickInstant(task, now) {
+        const timezone = task.timezone || DEFAULT_TIMEZONE;
+        const enumerated = enumerateOccurrences({ cron: task.cron, timezone }, new Date(now.getTime() - Scheduler.TICK_ATTRIBUTION_WINDOW_MS), now);
+        const last = enumerated.occurrences[enumerated.occurrences.length - 1];
+        if (enumerated.error || !last) {
+            const observed = now.toISOString();
+            return { scheduledFor: observed, scheduledForLocal: 'unknown', timezone };
+        }
+        return { scheduledFor: last.scheduledFor, scheduledForLocal: last.scheduledForLocal, timezone };
+    }
+    /**
+     * Issue #5763: best-effort ledger write for one occurrence of `task`.
+     *
+     * Never throws and never delays the caller: the store write runs on the
+     * serialized chain and every failure is logged there. The ledger must not
+     * change `executeTask`'s return value or exception path (#4648 residual ⑧).
+     */
+    recordOccurrence(task, tick, status, evidence, delivery = 'not-applicable') {
+        const store = this.occurrenceStore;
+        if (!store || !tick) {
+            return;
+        }
+        const record = {
+            taskId: task.id,
+            scheduledFor: tick.scheduledFor,
+            scheduledForLocal: tick.scheduledForLocal,
+            timezone: tick.timezone,
+            cron: task.cron,
+            status,
+            delivery,
+            evidence,
+            observedAt: new Date().toISOString(),
+        };
+        this.occurrenceWriteChain = this.occurrenceWriteChain
+            .then(() => store.put(record))
+            .then(() => undefined, (error) => {
+            logger.error({ err: error, taskId: task.id, scheduledFor: tick.scheduledFor }, 'Occurrence ledger write failed (execution continues)');
+        });
+    }
+    /** Issue #5763: resolve the fire instant for a tick observed now. */
+    tickInstant(task) {
+        try {
+            return this.resolveTickInstant(task, new Date());
+        }
+        catch (error) {
+            logger.warn({ err: error, taskId: task.id }, 'Could not resolve tick fire instant; recording under unknown identity');
+            const observed = new Date().toISOString();
+            return { scheduledFor: observed, scheduledForLocal: 'unknown', timezone: task.timezone || DEFAULT_TIMEZONE };
+        }
     }
     /**
      * Graceful shutdown timeout for waiting on running tasks.
@@ -390,6 +569,7 @@ export class Scheduler {
      *   (default: 5000ms). Set to 0 to skip waiting.
      */
     async stop(timeoutMs) {
+        const wasRunning = this.running;
         this.running = false;
         this.commandStopGeneration++;
         // Stop all cron timers first (prevents new executions)
@@ -398,6 +578,11 @@ export class Scheduler {
             logger.debug({ taskId }, 'Stopped cron job');
         }
         this.activeJobs.clear();
+        // Issue #5763: the cron jobs are gone from this instant on — record it as
+        // the clean stop a later start reconciles against (only if we ran at all).
+        if (wasRunning) {
+            await this.recordOccurrenceStop();
+        }
         // Command schedules own subprocesses, unlike agent turns. Cancel them
         // before waiting for drain so shutdown cannot abandon process groups.
         for (const controllers of this.activeCommandControllers.values()) {
@@ -482,13 +667,21 @@ export class Scheduler {
      * double-deliver. One attempt, warn on failure, return undefined so the
      * caller can fall back (e.g. no reply root).
      */
-    async sendInformationalNotification(task, message) {
+    async sendInformationalNotification(task, message, 
+    /**
+     * Issue #5763: reports whether the channel accepted the notice. Only the
+     * caller's ledger `delivery` field depends on it — never the task's
+     * execution path, which stays best-effort (#5656).
+     */
+    onDelivery) {
         try {
             const messageId = await this.callbacks.sendMessage(task.chatId, message);
+            onDelivery?.(true);
             return typeof messageId === 'string' ? messageId : undefined;
         }
         catch (error) {
             logger.warn({ err: error, taskId: task.id, name: task.name, chatId: task.chatId }, 'Failed to send informational notification for scheduled task (best-effort — task execution continues)');
+            onDelivery?.(false);
             return undefined;
         }
     }
@@ -593,6 +786,15 @@ ${task.prompt ?? ''}`;
      * @param task - Task to execute
      */
     async executeTask(task) {
+        // Issue #5763: the fire instant this tick belongs to, resolved once before
+        // the first await so every skip / terminal record shares one identity.
+        const tick = this.occurrenceStore ? this.tickInstant(task) : undefined;
+        // Issue #5763: the ledger's `delivery` is independent of the execution
+        // status — it records whether the channel accepted the notices the
+        // scheduler itself sent for this occurrence (⏰ start, ⏱️ timeout, ❌
+        // failure). The agent's reply body is not delivered here (#5756).
+        let delivery = 'not-applicable';
+        const trackDelivery = (delivered) => { delivery = delivered ? 'sent' : 'failed'; };
         // Issue #869: Check cooldown period first
         if (task.cooldownPeriod && this.cooldownManager) {
             const isInCooldown = await this.cooldownManager.isInCooldown(task.id, task.cooldownPeriod);
@@ -605,7 +807,8 @@ ${task.prompt ?? ''}`;
                 await this.sendInformationalNotification(task, `⏰ 定时任务「${task.name}」冷静期中，跳过执行\n` +
                     `   上次执行: ${status.lastExecutionTime?.toLocaleString('zh-CN')}\n` +
                     `   冷静期结束: ${status.cooldownEndsAt?.toLocaleString('zh-CN')}\n` +
-                    `   剩余时间: ${remainingMinutes} 分钟`);
+                    `   剩余时间: ${remainingMinutes} 分钟`, trackDelivery);
+                this.recordOccurrence(task, tick, 'skipped', 'skipped-in-cooldown-period', delivery);
                 return;
             }
         }
@@ -613,10 +816,12 @@ ${task.prompt ?? ''}`;
         // A timed-out caller does not release ownership of a still-pending turn.
         if (this.activeExecutions.has(task.id) || this.pendingAgentTurns.has(task.id)) {
             logger.info({ taskId: task.id, name: task.name }, 'Task skipped - previous execution still running');
+            this.recordOccurrence(task, tick, 'skipped', 'skipped-previous-execution-still-running');
             return;
         }
         if (task.chatId && ([...this.activeExecutions.values()].includes(task.chatId) || [...this.pendingAgentTurns.values()].includes(task.chatId))) {
             logger.info({ taskId: task.id, name: task.name, chatId: task.chatId }, 'Task skipped - another scheduled execution is active for this chatId');
+            this.recordOccurrence(task, tick, 'skipped', 'skipped-another-execution-active-for-chat');
             return;
         }
         // A scheduled task should not be dispatched into a chat whose agent is
@@ -627,11 +832,16 @@ ${task.prompt ?? ''}`;
         // When no `isChatBusy` callback is wired, behavior is unchanged.
         if (task.chatId && this.callbacks.isChatBusy?.(task.chatId)) {
             logger.info({ taskId: task.id, name: task.name, chatId: task.chatId }, 'Task skipped - chat is busy (agent is processing a message)');
+            this.recordOccurrence(task, tick, 'skipped', 'skipped-chat-busy');
             return;
         }
         logger.info({ taskId: task.id, name: task.name }, 'Executing scheduled task');
         // Mark task as running
         this.activeExecutions.set(task.id, task.chatId);
+        // Issue #5763: admitted for execution — the ledger now holds this
+        // occurrence as `executing`; a terminal record below (or the next start's
+        // reconciliation, if this lifetime ends first) resolves it.
+        this.recordOccurrence(task, tick, 'executing', 'tick-admitted');
         const commandExecutionGeneration = this.commandStopGeneration;
         // Create drain promise if this is the first running task
         if (!this._drainPromise) {
@@ -647,6 +857,7 @@ ${task.prompt ?? ''}`;
             const currentTask = await this.scheduleManager.get(task.id);
             if (!currentTask) {
                 logger.info({ taskId: task.id, name: task.name }, 'Task file no longer exists, removing stale cron job');
+                this.recordOccurrence(task, tick, 'skipped', 'skipped-schedule-file-removed-before-execution');
                 this.cleanupTaskTracking(task);
                 this.removeTask(task.id);
                 this.resolveDrainIfNeeded();
@@ -655,6 +866,7 @@ ${task.prompt ?? ''}`;
         }
         catch (error) {
             logger.error({ err: error, taskId: task.id }, 'Failed to verify schedule file existence, skipping execution');
+            this.recordOccurrence(task, tick, 'unknown', 'schedule-file-verification-failed');
             this.cleanupTaskTracking(task);
             this.removeTask(task.id);
             this.resolveDrainIfNeeded();
@@ -680,7 +892,7 @@ ${task.prompt ?? ''}`;
                     }
                     // Issue #5656: informational start notice — best-effort, the
                     // command must still execute if the channel is briefly down.
-                    await this.sendInformationalNotification(task, `⏰ 定时任务「${task.name}」开始执行命令...`);
+                    await this.sendInformationalNotification(task, `⏰ 定时任务「${task.name}」开始执行命令...`, trackDelivery);
                     if (controller.signal.aborted || commandExecutionGeneration !== this.commandStopGeneration) {
                         throw new CommandCancelledError();
                     }
@@ -706,6 +918,7 @@ ${task.prompt ?? ''}`;
                         stdoutTruncated: result.stdoutTruncated,
                         stderrTruncated: result.stderrTruncated,
                     }, 'Scheduled command completed');
+                    this.recordOccurrence(task, tick, 'completed', 'command-exit-0', delivery);
                     return;
                 }
                 finally {
@@ -723,7 +936,8 @@ ${task.prompt ?? ''}`;
                 // Issue #5656: informational misconfiguration notice. The neutral
                 // skip decision is already made; a channel failure while reporting
                 // it must not turn this into a counted task failure in the catch.
-                await this.sendInformationalNotification(task, `⚠️ 定时任务「${task.name}」无法执行: InputMessageRouter 未配置或任务缺少 chatId`);
+                await this.sendInformationalNotification(task, `⚠️ 定时任务「${task.name}」无法执行: InputMessageRouter 未配置或任务缺少 chatId`, trackDelivery);
+                this.recordOccurrence(task, tick, 'skipped', 'skipped-router-or-chatid-missing', delivery);
                 return;
             }
             const freshSession = task.freshSession ?? (task.clearContext === false ? false : true);
@@ -740,7 +954,7 @@ ${task.prompt ?? ''}`;
             // the task never routed, the whole run was lost, and it was counted as
             // a consecutive failure toward the chronic alert. No retry (#507):
             // fail once, warn, keep routing without a reply root.
-            const startMessageId = await this.sendInformationalNotification(task, `⏰ 定时任务「${task.name}」开始执行...`);
+            const startMessageId = await this.sendInformationalNotification(task, `⏰ 定时任务「${task.name}」开始执行...`, trackDelivery);
             {
                 const systemMessage = {
                     id: `sched-${task.id}-${randomUUID()}`,
@@ -807,6 +1021,9 @@ ${task.prompt ?? ''}`;
                     chatId: task.chatId,
                     elapsedMs: Date.now() - taskStartedAt,
                 }, 'Scheduled task completed (agent turn finished)');
+                // Issue #5763: execution outcome only — the delivery of the agent's
+                // reply is a separate concern (#5756) and is not recorded here.
+                this.recordOccurrence(task, tick, 'completed', 'agent-turn-finished', delivery);
             }
         }
         catch (error) {
@@ -844,10 +1061,12 @@ ${task.prompt ?? ''}`;
                 // same-messageId re-push guard (empty-turn replay), which is exactly
                 // the neutral shape this branch describes.
                 logger.info(outcomeContext, 'Scheduled task turn superseded by a newer message (neutral — not counted as failure)');
+                this.recordOccurrence(task, tick, 'unknown', 'turn-superseded-by-newer-message', delivery);
                 return;
             }
             if (cause instanceof CommandCancelledError) {
                 logger.info(outcomeContext, 'Scheduled command cancelled during scheduler shutdown (neutral)');
+                this.recordOccurrence(task, tick, 'skipped', 'cancelled-during-scheduler-shutdown', delivery);
                 return;
             }
             if (cause instanceof TaskTimeoutError) {
@@ -866,13 +1085,19 @@ ${task.prompt ?? ''}`;
                 // a Feishu send failing here would replace the handled timeout and
                 // reject executeTask past the fire-and-forget cron onTick (unhandled
                 // rejection). The notification is best-effort.
+                // Issue #5763: the wait timed out, so the outcome is `unknown` (the
+                // turn may still finish); whether the ⏱️ notice reached the channel is
+                // recorded separately as `delivery`.
                 try {
                     await this.callbacks.sendMessage(task.chatId, `⏱️ 定时任务「${task.name}」执行超时 (${formatTimeout(cause.timeoutMs)})，已停止等待` +
                         '（agent 轮次可能仍在后台继续）。若该任务确需更长运行时间，请在 SCHEDULE.md 设置 timeoutMs。');
+                    trackDelivery(true);
                 }
                 catch (notifyErr) {
+                    trackDelivery(false);
                     logger.warn({ err: notifyErr, taskId: task.id, chatId: task.chatId }, 'Failed to send timeout notification for scheduled task');
                 }
+                this.recordOccurrence(task, tick, 'unknown', 'wait-timeout-turn-not-cancelled', delivery);
                 return;
             }
             // Issue #4648: track consecutive failures per task. With
@@ -907,12 +1132,18 @@ ${task.prompt ?? ''}`;
             // fire-and-forget cron onTick, i.e. an unhandled rejection. The
             // failure itself is fully logged above; the notification is
             // best-effort.
+            //
+            // Issue #5763: execution outcome (`failed`) and whether the ❌ notice
+            // reached the channel (`delivery`) are recorded as separate facts.
             try {
                 await this.callbacks.sendMessage(task.chatId, `❌ 定时任务「${task.name}」执行失败: ${errorMessage}${outcomeContext.sourceMessageId ? `\n请求: ${outcomeContext.sourceMessageId}` : ''}${outcomeContext.runId ? `\nrunId: ${outcomeContext.runId}` : ''}${outcomeContext.traceId ? `\ntraceId: ${outcomeContext.traceId}` : ''}`);
+                trackDelivery(true);
             }
             catch (notifyErr) {
+                trackDelivery(false);
                 logger.warn({ err: notifyErr, taskId: task.id, chatId: task.chatId }, 'Failed to send failure notification for scheduled task');
             }
+            this.recordOccurrence(task, tick, 'failed', 'agent-turn-ended-with-error', delivery);
         }
         finally {
             // Always remove from running tasks

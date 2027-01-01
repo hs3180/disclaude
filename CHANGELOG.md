@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.38] - 2027-01-01
+
+### Added
+
+- Scheduler: every scheduled occurrence is recorded in a per-workspace
+  ledger and reconciled at startup (#5763; #5767). Each occurrence has the
+  identity `taskId@scheduledFor` (the cron instant in the task's timezone) and
+  one of seven states: `pending`, `executing`, `skipped`, `failed`,
+  `completed`, `missed`, `unknown`; the scheduler's own notification delivery
+  (`not-applicable`, `sent`, `failed`, `unknown`) is stored separately from
+  the execution outcome. The ledger lives under `schedules/.occurrences/`
+  (`<task>.json` plus `lifecycle.json`), is written atomically, keeps 90 days
+  and 500 entries per task, and degrades to memory with a log line when it
+  cannot be written. On startup the scheduler reconciles occurrences that fell
+  across a restart: a clean stop before the instant and this start after it
+  with no record is `missed`; no stop evidence is not registered and reported
+  as `no-stop-evidence`; an `executing` entry left by the previous lifecycle is
+  `unknown`. A new token-gated read-only route
+  `GET /api/schedule/occurrences?taskId=<id>&at=<ISO>` returns the record
+  (`occurrence: null` when the ledger cannot answer, 503 when it is
+  unavailable). Past reminders are not re-sent and unknown work is not
+  re-executed.
+- Progress heartbeats for long-running turns carry one extra line saying what
+  the turn is doing, without any extra model call (#5762; #5765). Between the
+  tool-count sentence and "no intervention needed" the heartbeat now inserts
+  `最近在做：…`, built only from metadata the platform already holds on
+  `tool_use` events: in-progress todo subjects, agent and Bash one-line
+  descriptions (never the command body), skill names and file basenames. The
+  last three distinct labels are joined with ` → ` plus a tool-count suffix
+  when it fits; the line is capped at 80 code points. Labels that contain a
+  URL or a credential-like assignment are dropped. The timed fallback names
+  the tool being waited on. The new optional key
+  `agents.<runtime>.progressHeartbeat.detail` selects `labels` (default),
+  `tools` (tool counts only) or `off` (no line; the text is identical to
+  before). Trigger conditions and throttling are unchanged.
+
+### Fixed
+
+- Feishu: the final-state text of an agent-defined private input no longer
+  describes every failure as an unfinished authorization (#5784; #5785). The
+  three outcomes read as generic private-operation results — `succeeded`:
+  私密输入已提交,本次关联操作已完成。; `denied`: 本次私密操作未获授权,关联操作未执行,请检查所需权限。;
+  `failed`: 私密输入已提交,本次关联操作未成功完成,请查看后续处理结果。 — in both the card
+  and the chat notification, which share the same function. Outcome mapping,
+  one-time consumption, notification delivery and replay of the final state
+  are unchanged; invalid, expired, already-used and identity-mismatch keep
+  their own wording. The hint for an unregistered operation says 私密输入操作
+  instead of 鉴权操作.
+
+### Tests
+
+- A shared offline example-config fixture
+  (`makeOfflineConfig` / `writeOfflineConfig` in `packages/core/src/testing/`)
+  replaces the same minimal config copied by hand in 13 test files
+  (#5760; #5766). No runtime source changed; the placeholder `defaultModel`
+  labels in those tests are unified as `offline-fixture`.
+
 ## [0.6.37] - 2026-12-31
 
 ### Fixed

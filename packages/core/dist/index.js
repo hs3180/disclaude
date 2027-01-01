@@ -79,6 +79,8 @@ export { MessageQueue, ConversationSessionManager, ConversationOrchestrator, Ses
 export { CooldownManager, 
 // Issue #4648 residual ⑥: restart-surviving failure streaks
 TaskFailureStore, 
+// Issue #5763: occurrence ledger (restart-straddled occurrences)
+OccurrenceStore, classifyOccurrence, 
 // Issue #2947: Bot group chat mapping
 BotChatMappingStore, makeMappingKey, parseGroupNameToKey, purposeFromKey, 
 // Issue #1041: Full schedule module migrated from worker-node

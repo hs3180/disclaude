@@ -24,3 +24,6 @@ export { ScheduleFileScanner, ScheduleFileWatcher, } from './schedule-watcher.js
 export { ScheduleManager } from './schedule-manager.js';
 // Scheduler
 export { Scheduler, TaskTimeoutError, } from './scheduler.js';
+// Occurrence ledger (Issue #5763: restart-straddled occurrences, provable-missed vs unknown)
+export { classifyOccurrence, enumerateOccurrences, occurrenceKey, reconcileStartup, MAX_ENUMERATED_OCCURRENCES, } from './schedule-occurrence.js';
+export { OccurrenceStore, DEFAULT_OCCURRENCE_RETENTION_MS, DEFAULT_OCCURRENCES_PER_TASK, } from './occurrence-store.js';
