@@ -1,7 +1,9 @@
 /**
  * #5804: an attachment notification and the same peer's text sent right after (or before)
  * it reach the session as one turn in arrival order; a closed window, a failed download,
- * a disabled window and stop() all keep the pre-#5804 behaviour.
+ * a disabled window and stop() all keep the pre-#5804 behaviour. An attachment that ends up
+ * alone asks the model for a neutral description and the attachment's purpose instead of
+ * another answer to the earlier question (suggestion 3, #5181).
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
@@ -30,6 +32,13 @@ const image: WeChatUpdate = { message_id: 'image', from_user_id: 'peer', context
   item_list: [{ type: 2, image_item: { media: { encrypt_query_param: 'private-ref', aes_key: 'private-key' } } }] };
 const text: WeChatUpdate = { message_id: 'text', from_user_id: 'peer', context_token: 'ctx-text',
   item_list: [{ type: 1, text_item: { text: '这张图里的报错怎么处理' } }] };
+const laterText: WeChatUpdate = { message_id: 'text-2', from_user_id: 'peer', context_token: 'ctx-text-2',
+  item_list: [{ type: 1, text_item: { text: '把这张图的报错修掉' } }] };
+/** The generic notice of a ready attachment turn (#5754/#5181/#5804), spelled out as the contract. */
+const ATTACHMENT_NOTICE = '[Attachments from an earlier message are now available. Later user instructions take precedence; '
+  + 'do not restart or repeat already completed work. If no new instruction accompanies this message, do not apply an earlier '
+  + 'question or task to the attachment: state briefly and neutrally what the attachment is, then wait for the user to say what '
+  + 'they want done with it.]';
 
 /** A download that never finishes on its own; rejects with the abort signal like a real fetch. */
 const hangingDownload = (): NonNullable<WeChatListenerOptions['resolveAttachment']> =>
@@ -103,11 +112,41 @@ describe('attachment/text merge window (#5804)', () => {
     await vi.waitFor(() => expect(f.processor).toHaveBeenCalledOnce());
     const [turn] = turns(f.processor);
     expect(turn.messageId).toBe('image');
-    expect(turn.content).toBe('[Attachments from an earlier message are now available. Later user instructions take precedence; do not restart or repeat already completed work.]\n\n[Image received]');
+    expect(turn.content).toBe(`${ATTACHMENT_NOTICE}\n\n[Image received]`);
     // Text after the window is a plain turn, exactly as before.
     f.push([text]);
     await vi.waitFor(() => expect(f.processor).toHaveBeenCalledTimes(2));
     expect(turns(f.processor)[1]).toMatchObject({ messageId: 'text', content: '这张图里的报错怎么处理' });
+  });
+
+  it('attachment alone after an answered question (#5804 suggestion 3): the turn asks for a neutral description and the attachment\'s purpose, not another answer to that question; the attachment is delivered once', async () => {
+    const f = await fixture(() => Promise.resolve({ fileName: 'shot.png', filePath: join(tmpdir(), 'shot.png') }), 40);
+    // Turn 1: the user's question about the first screenshot, answered in its own turn as before.
+    f.push([text]); f.listener.start();
+    await vi.waitFor(() => expect(f.processor).toHaveBeenCalledOnce());
+    expect(turns(f.processor)[0]).toMatchObject({ messageId: 'text', content: '这张图里的报错怎么处理' });
+    // Turn 2: a new screenshot alone, no text inside the window → the model input names no earlier
+    // question and tells the model to describe the attachment neutrally and wait (synthetic stand-in
+    // for "the output does not answer Q1 again"; the real-model check is the maintainer's device).
+    f.push([image]);
+    await vi.waitFor(() => expect(f.processor).toHaveBeenCalledTimes(2));
+    const [, alone] = turns(f.processor);
+    expect(alone).toMatchObject({ messageId: 'image', chatId: 'peer', messageType: 'image',
+      metadata: { attachmentRecovery: expect.objectContaining({ state: 'completed', originalMessageId: 'image' }) } });
+    expect(alone.content).toBe(`${ATTACHMENT_NOTICE}\n\n[Image received]`);
+    expect(alone.content).toContain('If no new instruction accompanies this message, do not apply an earlier question or task to the attachment');
+    expect(alone.content).toContain('state briefly and neutrally what the attachment is, then wait for the user to say what they want done with it.');
+    expect(alone.content).not.toContain('这张图里的报错怎么处理');
+    // Not dropped (the attachment rides along) and not re-sent (exactly one turn for the image).
+    expect(alone.attachments).toEqual([expect.objectContaining({ fileName: 'shot.png' })]);
+    expect(f.processor.mock.calls.filter(call => (call[0] as IncomingMessage).messageId === 'image')).toHaveLength(1);
+    // Turn 3: text that arrives after the window is a plain turn, as before — it carries the
+    // instruction the model was told to wait for.
+    f.push([laterText]);
+    await vi.waitFor(() => expect(f.processor).toHaveBeenCalledTimes(3));
+    expect(turns(f.processor)[2]).toMatchObject({ messageId: 'text-2', content: '把这张图的报错修掉' });
+    expect(turns(f.processor)[2].content).not.toContain('Attachments from an earlier message');
+    await vi.waitFor(() => expect(f.snapshot()?.seenMessageIds).toEqual(expect.arrayContaining(['text', 'image', 'text-2'])));
   });
 
   it('text first while the image is still downloading: the text waits (off the poll loop) and is replayed once with the attachment', async () => {
