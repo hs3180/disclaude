@@ -31,30 +31,40 @@ agents:
   assistant:
     backend: claude
     llm: shared-gateway
+    # Progress heartbeat brief (Issue #5762). Optional, per runtime. detail:
+    #   labels (default) = one bounded line "最近在做：…" from the recent
+    #     model-authored tool labels (in-progress todo, Bash/Agent description,
+    #     Skill, file basename) plus the tool mix; never command bodies, file
+    #     contents, URLs or environment values.
+    #   tools = tool mix only; off = counts only (the pre-#5762 heartbeat).
+    progressHeartbeat:
+      detail: labels # labels | tools | off
     claude: # requires backend: claude; every key optional
       # Three-tier mapping for Claude Code's multi-agent model slots: which of
       # the provider's models pretends to be opus / sonnet / haiku (subagents
       # and background tasks resolve through these tiers). Every tier key is
       # optional; an omitted tier falls back to the provider defaultModel
-      # below — so you can skip `models` entirely and configure only
+      # below — so you can skip `modelMapping` entirely and configure only
       # defaultModel: all three tiers then point at that one model.
-      models:
-        opus: kimi-k3 # heavyweight tier
-        sonnet: kimi-k3-flash # default tier
-        haiku: kimi-k3-air # fast/background tier
+      modelMapping:
+        opus: kimi-k3.1-pro # heavyweight tier
+        sonnet: glm-5.3 # default tier
+        haiku: deepseek-flash # fast/background tier
       # Capability slot for the provider defaultModel when it is a gateway ID
-      # Claude Code does not know: a full Claude model ID (aliases are not
-      # auto-resolved here) whose catalog entry Claude Code applies to it.
-      # behavesAs: claude-opus-5
-      # Alternative to behavesAs (mutually exclusive): map several full Claude
-      # model IDs to provider IDs, e.g. a multi-model gateway:
-      # modelOverrides:
-      #   claude-opus-5: kimi-k3
-      #   claude-sonnet-4-5: kimi-k3-flash
-      #   claude-haiku-4-5: kimi-k3-flash
+      # Claude Code does not know: there is no separate `behavesAs` key
+      # (Issue #5422). The three tier mappings above (opus, sonnet, haiku) ARE
+      # the declaration — config compiles them into the modelOverrides
+      # parameter mapping at config time (omitted tiers derived from
+      # defaultModel), so editing the tier models above changes the applied
+      # Claude catalog identity everywhere. Claude Code resolves each tier
+      # alias against its current catalog, so the binding follows CLI
+      # upgrades. A stale `behavesAs` or `modelOverrides` key is a config
+      # error pointing here: this declaration is the ONLY configuration
+      # source — multi-slot gateways express their identities through the
+      # three tiers above.
       # Other Claude-only environment. The three tier variables above are
       # derived from `models`/defaultModel — set a tier in ONE place; setting
-      # e.g. ANTHROPIC_DEFAULT_HAIKU_MODEL here together with models.haiku is
+      # e.g. ANTHROPIC_DEFAULT_HAIKU_MODEL here together with modelMapping.haiku is
       # rejected (an explicit env entry still overrides a computed default).
       # env:
       #   ANTHROPIC_SMALL_FAST_MODEL: your-small-model
@@ -69,10 +79,35 @@ agents:
   #     binary: mini # default; the packaged mini-swe-agent alias is probed too
   #     executionEnvironment: local # the only supported policy; docker/SWE-ReX are out of scope
   #     timeoutMs: 0 # per-run wall-clock timeout; 0 disables (default)
+  # Optional Antigravity CLI backend (Issue #5807): drives the real local `agy`
+  # TUI over a pty (headless stream-json fallback). Antigravity owns its Google
+  # sign-in in an isolated per-account HOME (`disclaude harness install agy` /
+  # `disclaude harness login agy`); llms.*.api credentials are never sent to it.
+  # The bound llm supplies the model default; set `model` to a model listed by
+  # `agy models` (validated before each launch). See docs/agy-backend.md.
+  # antigravity:
+  #   backend: agy
+  #   llm: daily
+  #   model: gemini-3-pro # optional; must be available to the signed-in agy account
+  #   agy:
+  #     transport: auto # auto (pty TUI, headless fallback) | tui | headless
+  #     mode: auto # auto = agy's own tools enabled (policy a); default = none
+  #     approvalPolicy: ask # ask (Feishu card) | allow | deny
+  #     timeoutMs: 900000 # per-turn wall-clock timeout
+  #     idleTimeoutMs: 240000 # silent-turn idle timeout
+  #     turnStallMs: 10000 # DONE transcript wait when the screen is untrusted
+  #     spareCount: 0 # 0..3 pre-started idle TUI spares (default 0: opt-in)
+  #     spareTtlMs: 600000
+  #     keepConversationMs: 86400000 # continuation record retention (24 h)
+  #     maxConversations: 32
+  #     mcpTools: true # expose disclaude host tools through the `tools` MCP server
+  #     seedOversizedReplay: false # opt-in: seed >180 KB replays into agy's SQLite store
+  #     # binary: /absolute/path/to/agy
+  #     # home: /absolute/path/to/isolated-agy-home
 
   # Second runtime on the SAME provider: DSH sends llms.shared-gateway.defaultModel
   # verbatim, so changing the deployment default model means editing that one
-  # line. Claude-only keys (claude.models/behavesAs/modelOverrides/env) belong
+  # line. Claude-only keys (claude.modelMapping/env) belong
   # to the Claude agent above and are rejected here.
   research:
     backend: dsh
@@ -159,7 +194,7 @@ llms:
   # internally while dsh/pi/codex would put the literal string on the wire, so
   # the loader rejects e.g. `defaultModel: sonnet` on shared-gateway and asks
   # for exactly the shape above: pin the wire model here and map the Claude
-  # tiers via agents.<name>.claude.models (capability slot: behavesAs).
+  # tiers via agents.<name>.claude.modelMapping (capability slot: behavesAs).
 
 channels:
   # Personal WeChat via Tencent iLink. First run: disclaude wechat login
@@ -167,6 +202,10 @@ channels:
     enabled: false
     # Optional absolute path, same as login --state-dir; default ~/.disclaude/wechat
     # stateDir: /absolute/path/to/private/wechat-account
+    # #5804: an attachment and the same sender's text sent right after or before
+    # it (either order) are delivered as one turn. Milliseconds; 0 restores the
+    # separate turns. Default 12000.
+    # mergeWindowMs: 12000
     # Per-app default agent, below the chat's saved /agent use choice and
     # above the global default (#5476). Dynamic accounts may instead set it on
     # their channels.wechat:<registration-id> block.

@@ -43,8 +43,8 @@ export interface CodexAgentGovernanceConfig {
   weeklyLimitCooldownMs?: number;
 }
 
-/** Codex CLI reasoning levels currently exposed by the model catalog. */
-export type CodexReasoningEffort =
+/** Reasoning effort levels for runtimes that support effort control (generic config; currently matching the codex CLI catalog). */
+export type ReasoningEffort =
   | 'minimal'
   | 'low'
   | 'medium'
@@ -78,13 +78,58 @@ export interface MiniSweAgentConfig {
 }
 
 /**
+ * Google Antigravity CLI (`agy`) backend settings (Issue #5807).
+ *
+ * disclaude drives the real `agy` TUI through a pty and reads replies from
+ * agy's own transcripts (headless `--input-format stream-json` is the
+ * fallback). Google sign-in lives in an isolated per-account HOME that agy
+ * owns (`disclaude harness login agy`); no API key or bound-LLM credential is
+ * used by this backend.
+ */
+export interface AgyAgentConfig {
+  /** Executable name or absolute path. Default: managed harness copy, then `agy` on PATH. */
+  binary?: string;
+  /** Isolated agy HOME (overrides DISCLAUDE_AGY_HOME). Default ~/.local/state/disclaude/agy/home. */
+  home?: string;
+  /** Driver transport: real TUI over pty (default auto), or headless stream-json fallback. */
+  transport?: 'auto' | 'tui' | 'headless';
+  /** agy agent mode flag: `auto` (default, policy a: agy's own tools enabled) or `default`. */
+  mode?: 'auto' | 'default';
+  /** Per-turn wall-clock timeout in ms (default 900000). */
+  timeoutMs?: number;
+  /** Turn idle timeout in ms before cancelling a silent turn (default 240000). */
+  idleTimeoutMs?: number;
+  /** Screen-untrustworthy fallback: how long a DONE transcript waits without READY before concluding (default 10000). */
+  turnStallMs?: number;
+  /** What to do when agy shows an approval prompt: ask via Feishu card (default), or allow/deny automatically. */
+  approvalPolicy?: 'ask' | 'allow' | 'deny';
+  /** Spare pre-started agy TUI instances (0..3, default 0; 0 disables background pre-warming). */
+  spareCount?: number;
+  /** Spare instance TTL in ms (default 600000). */
+  spareTtlMs?: number;
+  /** Maximum parked conversations kept for continuation (default 32). */
+  maxParked?: number;
+  /** Conversation retention in ms (default 86400000 = 24 h). */
+  keepConversationMs?: number;
+  /** Maximum conversations retained in the session store (default 32). */
+  maxConversations?: number;
+  /** Expose disclaude host tools to agy through the MCP bridge (default true). */
+  mcpTools?: boolean;
+  /**
+   * Allow writing oversized replay history (>180 KB) directly into agy's
+   * internal SQLite conversation store (default false; returns 413 instead).
+   */
+  seedOversizedReplay?: boolean;
+}
+
+/**
  * Claude's multi-agent model tiers (review 2026-11-06): the models that
  * pretend to be Claude Code's opus/sonnet/haiku slots. Every tier is
  * optional; an omitted tier falls back to the bound provider's
  * `defaultModel`, so configuring only the provider default points all three
  * tiers at that one model.
  */
-export interface ClaudeModelTiers {
+export interface ClaudeModelMapping {
   /** Model serving the opus (heavyweight) tier. */
   opus?: string;
   /** Model serving the sonnet (default) tier. */
@@ -94,12 +139,22 @@ export interface ClaudeModelTiers {
 }
 
 export interface ClaudeAgentConfig {
-  /** Full Claude catalog identity used for the provider default model. */
-  behavesAs?: string;
-  /** Claude model names (including Opus/Sonnet/Haiku slots) mapped to provider IDs. */
-  modelOverrides?: Record<string, string>;
-  /** Three-tier opus/sonnet/haiku model mapping for Claude Code multi-agent use. */
-  models?: ClaudeModelTiers;
+  /**
+   * Three-tier opus/sonnet/haiku model mapping, and the single source of the
+   * capability-slot binding (Issue #5422): no separate `behavesAs` or raw
+   * full-Claude-ID override configuration key exists — this
+   * declaration is the only configuration source. Config completes the
+   * declaration itself into the applied model mapping at config
+   * time — every tier alias key maps to `modelMapping.<tier>`, an omitted
+   * tier deriving from the provider `defaultModel` — so editing
+   * `modelMapping` changes the applied Claude catalog identity everywhere at
+   * once. Claude Code resolves each tier alias against its current catalog,
+   * so the binding follows CLI upgrades instead of pinning a full ID.
+   * Multi-slot gateway needs are expressed through these tiers; a stale
+   * `behavesAs` or raw override key is a config error pointing here,
+   * never a silent no-op.
+   */
+  modelMapping?: ClaudeModelMapping;
   /** Claude-specific environment, including ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL. */
   env?: Record<string, string>;
 }
@@ -108,7 +163,7 @@ export interface AgentConfig {
   /** Claude-only model and environment settings. */
   claude?: ClaudeAgentConfig;
   /** Agent runtime. */
-  agentBackend?: 'claude' | 'pi' | 'codex' | 'dsh' | 'miniswe';
+  agentBackend?: 'claude' | 'pi' | 'codex' | 'dsh' | 'miniswe' | 'agy';
   /** DSH composition. Changes apply after service restart. Default: standard. */
   mode?: 'minimal' | 'standard';
   /** Optional isolated DSH home directory (overrides DSH_HOME). */
@@ -135,6 +190,12 @@ export interface AgentConfig {
    * `llms.<name>.api` connection.
    */
   miniswe?: MiniSweAgentConfig;
+  /**
+   * Google Antigravity CLI (`agy`) backend settings (Issue #5807). Only
+   * meaningful with `agentBackend: 'agy'`; Google sign-in and quota belong to
+   * agy's isolated HOME (`disclaude harness login agy`), never to `llms.*.api`.
+   */
+  agy?: AgyAgentConfig;
   /** Permission mode for SDK */
   permissionMode?: 'default' | 'bypassPermissions';
   /** Maximum concurrent tasks */
@@ -152,6 +213,14 @@ export interface AgentConfig {
    * a token trigger; 0 disables automatic compaction. DSH resolves its own policy.
    */
   autoCompactWindow?: number | 'auto';
+  /**
+   * Issue #5762 (T-120): narration-silent progress heartbeat brief (#5654).
+   * `detail`: `'labels'` (default) — recent model-authored tool labels plus
+   * the tool mix; `'tools'` — tool mix only; `'off'` — counts only, the
+   * pre-#5762 text. Labels are description-grade fields only (never command
+   * bodies, file contents, URLs or environment values).
+   */
+  progressHeartbeat?: { detail?: 'off' | 'tools' | 'labels' };
   /**
    * SDK HTTP request timeout in milliseconds.
    * Sets the ANTHROPIC_TIMEOUT environment variable for the SDK subprocess,
@@ -204,7 +273,7 @@ export interface LlmConfig {
    * provider-level default, not a harness setting: runtimes that cannot
    * apply an effort ignore it. Omission keeps the model's own default.
    */
-  reasoningEffort?: CodexReasoningEffort;
+  reasoningEffort?: ReasoningEffort;
   /** Maximum live host sessions sharing this LLM, across named agents. */
   maxConcurrentSessions?: number;
   api?: {
@@ -217,15 +286,20 @@ export interface LlmConfig {
   env?: Record<string, string>;
 }
 
-/** A named runtime bound to exactly one named LLM. */
+/** A runtime keyed by its backend name, bound to exactly one named LLM. */
 export interface AgentDefinition extends Omit<AgentConfig, 'agentBackend'> {
-  backend: NonNullable<AgentConfig['agentBackend']>;
   llm: string;
+  /**
+   * Optional per-runtime model pin (r4 review 5948908832): outranks the bound
+   * provider's defaultModel; when omitted the resolution falls back to
+   * llms.<llm>.defaultModel.
+   */
+  model?: string;
   default?: boolean;
 }
 
 /** Internal resolved preset shared by validation and agent construction. */
-export interface AgentPreset extends AgentConfig {
+export interface AgentRuntime extends AgentConfig {
   agentBackend: NonNullable<AgentConfig['agentBackend']>;
   /**
    * Resolved access method of the bound llms entry (Issue #5338). Always set
@@ -243,12 +317,12 @@ export interface AgentPreset extends AgentConfig {
   missingEnvReferences?: string[];
   default?: boolean;
   llm: string;
-  reasoningEffort?: CodexReasoningEffort;
+  reasoningEffort?: ReasoningEffort;
   maxConcurrentSessions?: number;
-  /** Resolved Claude Code modelOverrides map (Issues #5410, #5679); compiled for every preset sharing the binding, applied by Claude runtimes only. */
-  modelOverrides?: Record<string, string>;
+  /** Compiled three-tier `modelMapping` (Issue #5422): the agent's `claude.modelMapping` declaration completed at config time, omitted tiers deriving from the provider `defaultModel`; applied by Claude runtimes only. */
+  modelMapping?: Record<string, string>;
 }
-export type AgentPresets = Record<string, AgentPreset>;
+export type AgentRuntimes = Record<string, AgentRuntime>;
 
 /**
  * A user-declared channel: a `channels.<name>` entry carrying an explicit
@@ -526,6 +600,11 @@ export interface DisclaudeConfig {
   workspace?: WorkspaceConfig;
   /** Named runtimes and their LLM bindings. */
   agents?: Record<string, AgentDefinition>;
+  /**
+   * Default harness binding for chats that declare no runtime (r4 review
+   * 5948908832): names a configured `agents` key.
+   */
+  defaultHarness?: string;
   /** Named models and API connections. */
   llms?: Record<string, LlmConfig>;
   /** Channel settings. */

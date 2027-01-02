@@ -48,7 +48,7 @@ vi.mock('@disclaude/core', async (importOriginal) => {
     createControlHandler: vi.fn(),
     ProcessLock: vi.fn(),
     ProjectManager: vi.fn(),
-    resolveAgentPreset: vi.fn(),
+    resolveAgentRuntime: vi.fn(),
     getProvider: vi.fn(),
     TaskResultOutbox: vi.fn(),
   };
@@ -88,7 +88,7 @@ vi.mock('./channels/wired-descriptors.js', () => ({
   BUILTIN_WIRED_DESCRIPTORS: [],
 }));
 
-import { resolveStartupApiToken, publishChannelApiEnvironment, parseArgs, resolveChannelConfigs, isPortAvailable, waitForPortAvailable, validateWorkspaceDir } from './cli-main.js';
+import { resolveStartupApiToken, publishChannelApiToken, publishChannelApiEnvironment, parseArgs, resolveChannelConfigs, isPortAvailable, waitForPortAvailable, validateWorkspaceDir } from './cli-main.js';
 import type { DisclaudeConfigWithChannels } from '@disclaude/core';
 
 // ============================================================================
@@ -627,5 +627,21 @@ describe('managed Channel API environment', () => {
     expect(readChild()).toEqual({ url: 'http://127.0.0.1:43123', token: 'cli-test-token' });
     publishChannelApiEnvironment('http://127.0.0.1:43124', undefined, env);
     expect(readChild()).toEqual({ url: 'http://127.0.0.1:43124' });
+  });
+
+  it('publishes the startup token before channels can spawn children (#5789)', () => {
+    // Token is known before listen; the address is not and must not be invented.
+    const env: NodeJS.ProcessEnv = { PATH: process.env.PATH };
+    publishChannelApiToken(resolveStartupApiToken(), env);
+    expect(env.DISCLAUDE_API_TOKEN).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(env).not.toHaveProperty('DISCLAUDE_API_BASE_URL');
+    // No token → leave whatever the operator's environment carried in place.
+    const inherited: NodeJS.ProcessEnv = { DISCLAUDE_API_TOKEN: 'inherited' };
+    publishChannelApiToken(undefined, inherited);
+    expect(inherited.DISCLAUDE_API_TOKEN).toBe('inherited');
+    // A child spawned from that point sees the token the server will check.
+    const child = execFileSync(process.execPath, ['-e', 'process.stdout.write(process.env.DISCLAUDE_API_TOKEN || "")'],
+      { env, encoding: 'utf8' });
+    expect(child).toBe(env.DISCLAUDE_API_TOKEN);
   });
 });

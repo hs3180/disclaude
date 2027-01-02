@@ -270,14 +270,14 @@ describe('MessageHandler', () => {
       handler.clearClient();
     });
     it('routes agent-config card callbacks to the config card service without an agent turn (#4914)', async () => {
-      const switchAgentPreset = vi.fn().mockReturnValue({
+      const switchAgentRuntime = vi.fn().mockReturnValue({
         ok: true, active: { name: 'solo', agentBackend: 'pi', model: 'm1' }, sessionBoundary: 'new-session' as const,
       });
       const { handler } = createHandler({
         agentConfigAccess: () => ({
-          listPresets: () => [{ name: 'solo', agentBackend: 'pi', model: 'm1' }],
-          getActivePreset: () => ({ name: 'solo', agentBackend: 'pi', model: 'm1' }),
-          switchAgentPreset,
+          listRuntimes: () => [{ name: 'solo', agentBackend: 'pi', model: 'm1' }],
+          getActiveRuntime: () => ({ name: 'solo', agentBackend: 'pi', model: 'm1' }),
+          switchAgentRuntime,
         }),
       });
       const create = vi.fn((req: { data?: { receive_id?: string; content?: string } }) => Promise.resolve({
@@ -306,7 +306,7 @@ describe('MessageHandler', () => {
       }));
       await vi.waitFor(() => expect(patch).toHaveBeenCalledOnce());
       expect(String(patch.mock.calls[0][0].data.content)).toContain('已取消');
-      expect(switchAgentPreset).not.toHaveBeenCalled();
+      expect(switchAgentRuntime).not.toHaveBeenCalled();
       expect(mockState.emitMessage).not.toHaveBeenCalled();
       expect(mockState.sendMessage).not.toHaveBeenCalled();
       expect(mockState.logCardInteraction).not.toHaveBeenCalled();
@@ -348,7 +348,7 @@ describe('MessageHandler', () => {
         const [{ value }] = card.body.elements[1].elements[1].behaviors;
         await handler.handleCardAction(cardActionEvent({ context: { open_message_id: 'task-card', open_chat_id: 'chat_001' },
           action: { tag: 'button', value, form_value: { credential: 'synthetic-task-private' } } }));
-        await vi.waitFor(() => expect(mockState.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: '本次鉴权操作已完成。' })));
+        await vi.waitFor(() => expect(mockState.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: '私密输入已提交，本次关联操作已完成。' })));
         expect(mockState.emitMessage).not.toHaveBeenCalled();
         expect(mockState.logCardInteraction).not.toHaveBeenCalled();
         expect(mockState.resolveActionPrompt).not.toHaveBeenCalled();
@@ -369,13 +369,13 @@ describe('MessageHandler', () => {
         const submit = cardActionEvent({ context: { open_message_id: 'task-card', open_chat_id: 'chat_001' },
           action: { tag: 'button', value, form_value: { credential: 'synthetic-task-private' } } });
         await handler.handleCardAction(submit);
-        await vi.waitFor(() => expect(mockState.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: '本次鉴权操作已完成。' })));
+        await vi.waitFor(() => expect(mockState.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: '私密输入已提交，本次关联操作已完成。' })));
         const typing = await handler.handleCardAction(cardActionEvent({ context: { open_message_id: 'task-card', open_chat_id: 'chat_001' }, action: { tag: 'input' } }));
         expect(typing).toEqual({ toast: { type: 'info', content: '输入已同步。' } });
         // A replayed submission re-asserts the terminal status, never expired text.
         await handler.handleCardAction(submit);
         await vi.waitFor(() => expect(patch).toHaveBeenCalledWith(expect.objectContaining({ path: { message_id: 'task-card' } })));
-        expect(JSON.stringify(patch.mock.calls)).toContain('本次鉴权操作已完成。');
+        expect(JSON.stringify(patch.mock.calls)).toContain('私密输入已提交，本次关联操作已完成。');
         expect(JSON.stringify([...patch.mock.calls, ...mockState.sendMessage.mock.calls])).not.toContain('重新发起');
         expect(JSON.stringify(mockState.sendMessage.mock.calls)).not.toContain('synthetic-task-private');
       } finally {handler.clearClient();}
@@ -395,7 +395,7 @@ describe('MessageHandler', () => {
     const callback = cardActionEvent({ context: { open_message_id: 'private-card', open_chat_id: 'chat_001' },
       action: { tag: 'button', value, form_value: { credential: secret } } });
     await handler.handleCardAction(callback);
-    await vi.waitFor(() => expect(mockState.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: '本次鉴权操作已完成。' })));
+    await vi.waitFor(() => expect(mockState.sendMessage).toHaveBeenCalledWith(expect.objectContaining({ text: '私密输入已提交，本次关联操作已完成。' })));
     expect(consume).toHaveBeenCalledExactlyOnceWith(secret, expect.objectContaining({ actor: 'user_001', chat: 'chat_001', source: 'msg_001' }));
     expect(mockState.emitMessage).not.toHaveBeenCalled();
     expect(mockState.logCardInteraction).not.toHaveBeenCalled();
@@ -653,6 +653,33 @@ describe('MessageHandler', () => {
         'text',
         expect.any(Number),
       );
+    });
+
+    // Issue #5771 (logging regression): post and interactive entries keep logging
+    // their extracted text under the channel type, and unsupported types are not
+    // logged at all; attachment placeholders are covered in the file/image suite.
+    it('logs post and interactive entries as extracted text and skips unsupported types (#5771)', async () => {
+      const { handler } = createHandler();
+      await handler.handleMessageReceive(postEvent([[{ tag: 'text', text: '第一段' }]]));
+      expect(mockState.logIncomingMessage).toHaveBeenLastCalledWith('msg_post', 'user_001', 'chat_001', expect.stringContaining('第一段'), 'post', expect.any(Number));
+      await handler.handleMessageReceive({
+        event: {
+          message: {
+            message_id: 'msg_card', chat_id: 'chat_001', chat_type: 'p2p',
+            content: JSON.stringify({ header: { title: { content: '标题' } }, elements: [{ tag: 'markdown', content: '正文' }] }),
+            message_type: 'interactive', create_time: Date.now(),
+          },
+          sender: { sender_type: 'user', sender_id: { open_id: 'user_001' } },
+        },
+      } as any);
+      expect(mockState.logIncomingMessage).toHaveBeenLastCalledWith('msg_card', 'user_001', 'chat_001', 'Mocked full card content', 'interactive', expect.any(Number));
+      await handler.handleMessageReceive({
+        event: {
+          message: { message_id: 'msg_sticker', chat_id: 'chat_001', chat_type: 'p2p', content: '{}', message_type: 'sticker', create_time: Date.now() },
+          sender: { sender_type: 'user', sender_id: { open_id: 'user_001' } },
+        },
+      } as any);
+      expect(mockState.logIncomingMessage).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -1202,6 +1229,26 @@ describe('MessageHandler', () => {
       }));
       expect(firstCallArg(mockState.emitMessage).attachments).toEqual([{ fileName: 'input-a.csv', filePath: '/tmp/mh-test/downloads/input-a.csv' }]);
       expect(firstCallArg(mockState.emitMessage).content).not.toContain('sdk-token');
+    });
+
+    // Issue #5771: the log line carries the resource name and key so `history
+    // query` can expose them (parsed by history/history-query.ts).
+    it('logs the file name and key with the received placeholder (#5771)', async () => {
+      const { handler } = createHandler();
+      await handler.handleMessageReceive(fileEvent('file', { file_key: 'file_key_a', file_name: 'input a.csv' }));
+      expect(mockState.logIncomingMessage).toHaveBeenCalledWith(
+        'msg_file', 'user_001', 'chat_001',
+        '[file received] name=<input a.csv> key=<file_key_a> → /tmp/mh-test/downloads/input a.csv',
+        'file', expect.any(Number),
+      );
+    });
+
+    it('logs the image name and key without a path when no download is possible (#5771)', async () => {
+      const { handler } = createHandler({ tenantAccessToken: '' });
+      await handler.handleMessageReceive(fileEvent('image', { image_key: 'img_001' }));
+      expect(mockState.logIncomingMessage).toHaveBeenCalledWith(
+        'msg_file', 'user_001', 'chat_001', '[image received] name=<image_img_001> key=<img_001>', 'image', expect.any(Number),
+      );
     });
 
     it('uses a relative CLI output in the download directory', async () => {

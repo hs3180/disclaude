@@ -53,11 +53,11 @@ import { delimiter, join } from 'node:path';
 import { createLogger } from '../../../utils/logger.js';
 import { Config } from '../../../config/index.js';
 import {
-  isCodexReasoningEffort,
+  isReasoningEffort,
   type CodexEffortSource,
   type CodexModelSource,
 } from '../../../config/codex-settings.js';
-import type { CodexReasoningEffort } from '../../../config/types.js';
+import type { ReasoningEffort } from '../../../config/types.js';
 import type { ChatAgentHooks, IAgentSDKProvider } from '../../interface.js';
 import type { BaseAgentConfig } from '../../../agents/types.js';
 import { withCodexSourceCitations } from './source-citations.js';
@@ -83,6 +83,8 @@ import { LiveInputRejectedError } from '../../live-input.js';
 import {
   CodexAppServerRequestTimeoutError,
   CodexAppServerRpcError,
+  CodexThreadResumeAbandonedError,
+  codexThreadResumeTimeoutHint,
   type CodexAppServerDynamicToolCallRequest,
   type CodexAppServerDynamicToolCallResult,
 } from './app-server-transport.js';
@@ -120,6 +122,16 @@ const logger = createLogger('CodexAgentProvider');
  * ChatAgent's existing failure accounting is untouched.
  */
 const CODEX_OUTPUT_LIMIT_TEXT = /Incomplete response returned, reason:\s*max_output_tokens/i;
+
+/**
+ * #5801: consecutive `thread/resume` timeouts a session tolerates before the
+ * provider stops resuming that thread and fails fast with a /reset hint.
+ * Each timeout costs the user the full request timeout (30s); the issue
+ * timeline was three identical waits for one dead thread. Two keeps a single
+ * transient stall recoverable while bounding the wait; forgetSession (/reset)
+ * and a successful resume both clear the count.
+ */
+export const CODEX_RESUME_TIMEOUT_CAP = 2;
 
 function readCodexOutputLimitFailure(error: unknown): { message: string } | undefined {
   const message = error && typeof error === 'object'
@@ -308,7 +320,7 @@ export interface CodexAgentProviderOptions {
   /** Source of the resolved default model, for actionable run readback. */
   modelSource?: CodexModelSource;
   /** Default explicit model reasoning effort; unset defers to Codex config/model defaults. */
-  reasoningEffort?: CodexReasoningEffort;
+  reasoningEffort?: ReasoningEffort;
   /** Source of the resolved default effort, for actionable run readback. */
   reasoningEffortSource?: CodexEffortSource;
   /** Explicit opt-in; `exec` remains the default compatibility transport. */
@@ -361,7 +373,7 @@ export class CodexAgentProvider implements IAgentSDKProvider {
   private readonly env: Record<string, string | undefined>;
   private readonly model: string | undefined;
   private readonly modelSource: CodexModelSource;
-  private readonly reasoningEffort: CodexReasoningEffort | undefined;
+  private readonly reasoningEffort: ReasoningEffort | undefined;
   private readonly reasoningEffortSource: CodexEffortSource;
   private readonly sandboxOverride: CodexSandboxLevel | undefined;
   private readonly fullAccess: boolean;
@@ -375,6 +387,8 @@ export class CodexAgentProvider implements IAgentSDKProvider {
   private readonly appServerLifecycles = new Map<string, CodexAppServerLifecycle>();
   private readonly appServerStops = new Map<string, () => void>();
   private readonly appServerThreadIds = new Map<string, string>();
+  /** #5801: consecutive thread/resume timeouts per sessionKey, for its current thread. */
+  private readonly appServerResumeTimeouts = new Map<string, { threadId: string; count: number }>();
   private readonly appServerDynamicToolSignatures = new Map<string, string>();
   /** Cumulative quota counters (S5, #4632) — see CodexQuotaStats. */
   private readonly quota: CodexQuotaStats = {
@@ -551,6 +565,7 @@ export class CodexAgentProvider implements IAgentSDKProvider {
     void this.appServerLifecycles.get(sessionKey)?.close();
     this.appServerLifecycles.delete(sessionKey);
     this.appServerThreadIds.delete(sessionKey);
+    this.appServerResumeTimeouts.delete(sessionKey);
     this.appServerDynamicToolSignatures.delete(sessionKey);
     let hadRegistration = this.governor.forgetSession(sessionKey);
     for (const governor of this.llmGovernors.values()) {
@@ -636,10 +651,10 @@ export class CodexAgentProvider implements IAgentSDKProvider {
     const rawEffort = options.reasoningEffort ?? options.env?.CODEX_REASONING_EFFORT?.trim() ??
       this.env.CODEX_REASONING_EFFORT?.trim() ??
       (Object.hasOwn(options, 'reasoningEffort') ? undefined : this.reasoningEffort);
-    if (rawEffort && !isCodexReasoningEffort(rawEffort)) {
+    if (rawEffort && !isReasoningEffort(rawEffort)) {
       throw new Error('Codex reasoning effort must be one of: minimal, low, medium, high, xhigh, max, ultra');
     }
-    const requestedEffort = rawEffort as CodexReasoningEffort | undefined;
+    const requestedEffort = rawEffort as ReasoningEffort | undefined;
     const reasoningEffortSource = !requestedEffort
       ? 'codex-cli-model-default'
       : options.reasoningEffort
@@ -1570,7 +1585,7 @@ export class CodexAgentProvider implements IAgentSDKProvider {
     sandbox: CodexSandboxLevel,
     binary: string,
     codexModel: string | undefined,
-    reasoningEffort: CodexReasoningEffort | undefined,
+    reasoningEffort: ReasoningEffort | undefined,
     accessVia: 'chatgpt' | 'api' = 'chatgpt',
     accessApi?: { protocol: string; baseUrl?: string; apiKey: string },
   ): StreamQueryResult {
@@ -2069,6 +2084,14 @@ export class CodexAgentProvider implements IAgentSDKProvider {
                 },
               }, admissionAbort.signal, options.capacityAdmission);
               if (stopped) {break;}
+              // #5801: a thread whose resume timed out CODEX_RESUME_TIMEOUT_CAP
+              // times in a row is not resumed again — fail fast (no 30s wait, no
+              // app-server spawn) with a /reset hint instead of another stall.
+              const abandonedAfter = this.abandonedResume(sessionKey, threadId);
+              if (abandonedAfter) {
+                rpcStage = 'ensure-thread';
+                throw new CodexThreadResumeAbandonedError(threadId as string, abandonedAfter, this.appServerRequestTimeoutMs ?? 30_000);
+              }
               activeCorrelation = next.value.correlation;
               lastEventAt = Date.now();
               lastEventType = 'turn/start';
@@ -2141,13 +2164,26 @@ export class CodexAgentProvider implements IAgentSDKProvider {
               }, options.env, codexNativeSkillRoots(options.projectRoot ?? options.cwd, this.builtinRoot), accessApi);
               const requestedThreadId = threadId;
               rpcStage = 'ensure-thread';
-              threadId = await lifecycle.ensureThread(sessionKey, {
-                threadId,
-                cwd: options.cwd,
-                model: codexModel,
-                sandbox,
-                dynamicTools: dynamicToolRegistry.specs,
-              });
+              try {
+                threadId = await lifecycle.ensureThread(sessionKey, {
+                  threadId,
+                  cwd: options.cwd,
+                  model: codexModel,
+                  sandbox,
+                  dynamicTools: dynamicToolRegistry.specs,
+                });
+              } catch (error) {
+                // #5801: a resume timeout is remembered per thread so the next
+                // messages stop paying the same 30s; the error keeps its class
+                // (#5505) and only gains a user-facing hint below.
+                if (requestedThreadId && error instanceof CodexAppServerRequestTimeoutError && error.method === 'thread/resume') {
+                  this.appServerResumeTimeouts.set(sessionKey, {
+                    threadId: requestedThreadId, count: this.resumeTimeoutCount(sessionKey, requestedThreadId) + 1,
+                  });
+                }
+                throw error;
+              }
+              this.appServerResumeTimeouts.delete(sessionKey);
               if (this.appServerLifecycles.get(sessionKey) === lifecycle) {
                 this.appServerThreadIds.set(sessionKey, threadId);
                 this.appServerDynamicToolSignatures.set(sessionKey, dynamicToolSignature);
@@ -2339,6 +2375,11 @@ export class CodexAgentProvider implements IAgentSDKProvider {
         // settlement then overwrites with a generic iterator-ended report.
         const failure = error instanceof Error ? error : new Error(String(error));
         const rpcTimeout = error instanceof CodexAppServerRequestTimeoutError ? error : undefined;
+        // #5801: the hint rides on the declared error text (the only channel
+        // the ChatAgent failure notice prints verbatim), so the user learns
+        // the /reset recovery on the first timeout, not after the third.
+        const resumeTimeouts = rpcTimeout?.method === 'thread/resume' && rpcStage === 'ensure-thread'
+          ? this.resumeTimeoutCount(sessionKey, threadId) : 0;
         if (!stopped) {
           logger.warn({
             sessionKey,
@@ -2349,12 +2390,15 @@ export class CodexAgentProvider implements IAgentSDKProvider {
             // e.g. the writer-lock rejection wording stays searchable here.
             message: failure.message,
             ...(rpcTimeout ? { method: rpcTimeout.method, timeoutMs: rpcTimeout.timeoutMs } : {}),
+            ...(resumeTimeouts ? { resumeTimeouts, resumeTimeoutCap: CODEX_RESUME_TIMEOUT_CAP } : {}),
             uncertainSubmission: turnCloseUncertain,
             ...(failure.cause !== undefined ? { cause: failure.cause instanceof Error ? failure.cause.message : String(failure.cause) } : {}),
           }, 'Codex app-server stream failed before a terminal result');
           push({
             type: 'error',
-            content: failure.message,
+            content: resumeTimeouts
+              ? `${failure.message} ${codexThreadResumeTimeoutHint(resumeTimeouts, CODEX_RESUME_TIMEOUT_CAP)}`
+              : failure.message,
             role: 'system',
             metadata: {
               error: {
@@ -2430,6 +2474,18 @@ export class CodexAgentProvider implements IAgentSDKProvider {
     };
   }
 
+  /** #5801: consecutive thread/resume timeouts recorded for sessionKey's thread; 0 when none or for another thread. */
+  private resumeTimeoutCount(sessionKey: string, threadId: string | undefined): number {
+    const record = this.appServerResumeTimeouts.get(sessionKey);
+    return threadId && record?.threadId === threadId ? record.count : 0;
+  }
+
+  /** #5801: the timeout count when it has reached the cap (resume must be skipped), else undefined. */
+  private abandonedResume(sessionKey: string, threadId: string | undefined): number | undefined {
+    const count = this.resumeTimeoutCount(sessionKey, threadId);
+    return count >= CODEX_RESUME_TIMEOUT_CAP ? count : undefined;
+  }
+
   private createAppServerLifecycle(
     binary: string,
     sessionKey: string,
@@ -2502,6 +2558,7 @@ export class CodexAgentProvider implements IAgentSDKProvider {
     for (const lifecycle of this.appServerLifecycles.values()) {void lifecycle.close();}
     this.appServerLifecycles.clear();
     this.appServerThreadIds.clear();
+    this.appServerResumeTimeouts.clear();
     this.appServerDynamicToolSignatures.clear();
   }
 

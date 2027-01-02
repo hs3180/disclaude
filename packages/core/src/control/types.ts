@@ -6,7 +6,7 @@
 
 import type { ControlCommand, ControlResponse, ControlCommandType, ChannelCapabilities } from '../types/channel.js';
 import type { Logger } from '../utils/logger.js';
-import type { TriggerMode, CodexReasoningEffort } from '../config/types.js';
+import type { TriggerMode, ReasoningEffort } from '../config/types.js';
 import type { ProjectManager } from '../project/project-manager.js';
 import type { ChatFailureRecord } from '../feedback/failure-registry.js';
 import type { GoalStore, GoalRecord } from '../goals/goal-store.js';
@@ -31,6 +31,20 @@ export interface DebugGroup {
   name?: string;
   setAt: number;
 }
+
+/**
+ * Result of an agent selection change (/agent use, or the orthogonal
+ * backend/model dimension switches of Issue #5255). Failures may carry the
+ * selectable `options` of the rejected dimension so the caller can list what
+ * is available instead of hard-failing.
+ */
+export type AgentDimensionSwitchResult =
+  | {
+      ok: true;
+      active: { name: string; agentBackend: string; model: string; backendOverride?: string; modelOverride?: string; reasoningEffort?: ReasoningEffort };
+      sessionBoundary: 'new-session';
+    }
+  | { ok: false; error: string; options?: string[] };
 
 /**
  * 控制命令处理器上下文
@@ -76,16 +90,38 @@ export interface ControlHandlerContext {
      * as `resetThread`.
      */
     stopThread?(chatId: string, threadRootId: string): boolean;
-    listAgentPresets?(): Array<{ name: string; agentBackend: string; model: string; reasoningEffort?: CodexReasoningEffort }>;
-    getActiveAgentPreset?(chatId: string, threadRootId?: string):
-      { name: string; agentBackend: string; model: string; reasoningEffort?: CodexReasoningEffort } | undefined;
+    listAgentRuntimes?(): Array<{ name: string; agentBackend: string; model: string; reasoningEffort?: ReasoningEffort }>;
+    getActiveAgentRuntime?(chatId: string, threadRootId?: string):
+      { name: string; agentBackend: string; model: string; backendOverride?: string; modelOverride?: string; reasoningEffort?: ReasoningEffort } | undefined;
     /**
-     * Switch the session's preset and durably save the choice for the chat
-     * (#5476). `actorId` records who switched in the persisted selection.
+     * Issue #4913: read-only sourcing port — `'creation'` when the chat's
+     * persisted selection record carries a creation-time runtime declaration.
+     * The active runtime object itself never carries an origin field; the
+     * `/agent current` report asks here for its source line instead.
      */
-    switchAgentPreset?(chatId: string, presetName: string, threadRootId?: string, actorId?: string):
-      | { ok: true; active: { name: string; agentBackend: string; model: string; reasoningEffort?: CodexReasoningEffort }; sessionBoundary: 'new-session' }
-      | { ok: false; error: string };
+    getAgentSelectionSource?(chatId: string): 'creation' | undefined;
+    /**
+     * Switch the session's runtime and durably save the choice for the chat
+     * (#5476). `backend` names an `agents:` harness entry; the optional
+     * `model` rides as a session-scoped override when it differs from the
+     * harness's own model (Issue #5255 r4 two-parameter form). `actorId`
+     * records who switched in the persisted selection. The switch supersedes
+     * any orthogonal dimension override.
+     */
+    switchAgentRuntime?(chatId: string, backend: string, model?: string, threadRootId?: string, actorId?: string):
+      AgentDimensionSwitchResult;
+    /**
+     * Issue #5255: switch only the backend dimension of this session's agent,
+     * keeping the current model. Same new-native-session semantics as
+     * switchAgentRuntime. Session-scoped: not persisted, cleared by the next
+     * `/agent use`, and lost on service restart. On an incompatible target
+     * the failure carries the dimension's selectable `options`.
+     */
+    switchAgentBackend?(chatId: string, backend: string, threadRootId?: string):
+      AgentDimensionSwitchResult;
+    /** Issue #5255: switch only the model dimension, keeping the backend. */
+    switchAgentModel?(chatId: string, model: string, threadRootId?: string):
+      AgentDimensionSwitchResult;
     steer?(chatId: string, prompt: string, threadRootId?: string):
       Promise<{ ok: true; message: string } | { ok: false; error: string }>;
     canSteer?(chatId: string, threadRootId?: string): boolean;

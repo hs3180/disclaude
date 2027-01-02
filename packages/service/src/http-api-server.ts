@@ -1,4 +1,6 @@
 import { isPrivateWorkflowRequest, type PrivateWorkflowRequest } from './channels/feishu/private-workflows.js';
+import { AgentTaskEntryError, type AgentTaskEntry, type AgentTaskEntryErrorCode } from './agents/agent-task-entry.js';
+import { isTaskQuestionAskRequest, TaskQuestionRequestError, type TaskQuestionHostHandlers } from './goals/task-question-rest.js';
 /**
  * HTTP API Server for disclaude service.
  *
@@ -14,6 +16,7 @@ import { isPrivateWorkflowRequest, type PrivateWorkflowRequest } from './channel
  * - `GET /api/temp-chats` — List tracked temporary chats (REST parity with REST API listTempChats; #4279)
  * - `POST /api/push` — Push message to agent (equivalent to push_to_agent)
  * - `POST /api/upload-file` — Upload a local file to a chat by filePath (REST parity with REST API uploadFile; #4279)
+ * - `GET /api/pending-deliveries` — List a channel's generated-but-refused attachments with their delivery status (#5788)
  * - `POST /api/send-message` — Send a text message to a chat (REST parity with REST API sendMessage; #4279)
  * - `POST /api/send-card` — Send a Feishu card to a chat (REST parity with REST API sendCard; #4279)
  * - `POST /api/send-interactive` — Send an interactive card (buttons) to a chat (REST parity with REST API sendInteractive; #4279)
@@ -30,7 +33,7 @@ import { isPrivateWorkflowRequest, type PrivateWorkflowRequest } from './channel
 
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { createLogger, type TopicGroupMessageEvent, type FeishuCard, type ChannelCapabilities, type ChannelStatus } from '@disclaude/core';
+import { AppError, createLogger, type TopicGroupMessageEvent, type FeishuCard, type ChannelCapabilities, type ChannelStatus, type ChannelPendingDelivery } from '@disclaude/core';
 import { SERVICE_VERSION } from './version.js';
 import type { DeliveryHealth } from './health-types.js';
 import type { WeChatRegistrationHealth } from './channels/wechat/runtime.js';
@@ -43,6 +46,36 @@ import type {
 } from './research/watch-service.js';
 
 const logger = createLogger('HttpApiServer');
+
+/** Issue #5549: agent task entry error code → HTTP status. `rejected` is the owner's
+ * refusal (Project/permission gone, duplicate operation) — a request the current state
+ * cannot satisfy; `closing` is the service draining, so retryable later. */
+const AGENT_TASK_ERROR_STATUS: Readonly<Record<AgentTaskEntryErrorCode, number>> = {
+  'invalid-request': 400,
+  'project-unavailable': 400,
+  'directory-unavailable': 400,
+  'directory-outside-project': 400,
+  rejected: 400,
+  'no-verified-turn': 403,
+  'not-found': 404,
+  closing: 503,
+};
+
+/** Issue #5549: the `{chatId, id[, wait]}` body for result/stop. Like `start`, these
+ * endpoints accept no identity field: an unknown key is refused, not ignored. */
+function agentTaskTarget(body: Record<string, unknown>, allowWait: boolean):
+  | { chatId: string; id: string; wait?: number }
+  | { error: string } {
+  const allowed = allowWait ? new Set(['chatId', 'id', 'wait']) : new Set(['chatId', 'id']);
+  const extra = Object.keys(body).filter(key => !allowed.has(key));
+  if (extra.length) { return { error: `Agent task request must not carry ${extra.join(', ')}: identity is supplied by the service` }; }
+  if (typeof body.chatId !== 'string' || !body.chatId.trim()) { return { error: 'chatId is required' }; }
+  if (typeof body.id !== 'string' || !body.id.trim()) { return { error: 'id is required' }; }
+  if (body.wait !== undefined && (typeof body.wait !== 'number' || !Number.isFinite(body.wait) || body.wait < 0)) {
+    return { error: 'wait must be a non-negative number of seconds' };
+  }
+  return { chatId: body.chatId, id: body.id, ...(body.wait === undefined ? {} : { wait: body.wait }) };
+}
 
 export interface ChannelCapabilitySnapshot {
   id: string;
@@ -104,8 +137,19 @@ export interface PushResponse {
 
 /**
  * Handler for push requests. Routes a message to the appropriate agent.
+ * The optional runtime declaration (#4913) is already validated and durably
+ * bound by the caller BEFORE this handler runs, so the first prompt of a
+ * newly created chat runs on the selected runtime.
  */
 export type PushHandler = (chatId: string, message: string) => Promise<void>;
+
+/** Issue #4913: result of resolving/validating a creation-time runtime declaration. */
+export type RuntimeProfileDeclarerResult =
+  | { ok: true; active: { agentBackend: string; model: string; reasoningEffort?: string } }
+  | { ok: false; error: string };
+/** Issue #4913: resolves/validates a creation-time runtime declaration (sync or async). */
+export type RuntimeProfileDeclarer = (chatId: string, runtime: unknown, actorId: string, options?: { persist?: boolean }) =>
+  RuntimeProfileDeclarerResult | Promise<RuntimeProfileDeclarerResult>;
 
 /**
  * Response payload for uploadFile (mirrors REST API ChannelApiResponsePayloads).
@@ -139,6 +183,18 @@ export type UploadFileHandler = (
   filePath: string,
   threadId: string | undefined
 ) => Promise<UploadFileResponse>;
+
+/**
+ * Issue #5788 ②: reads one channel's durable "completed, pending delivery"
+ * ledger for GET /api/pending-deliveries. `undefined` = the channel exists
+ * but keeps no such ledger (or no channel has that id); an empty list = it has
+ * a ledger and nothing is pending for the filter — the REST surface keeps the
+ * two apart so "no view" is never read as "nothing pending".
+ */
+export type PendingDeliveriesProvider = (
+  channelId: string,
+  peer: string | undefined
+) => Promise<ChannelPendingDelivery[]> | undefined;
 
 /**
  * Issue #5630: how long a remembered same-key upload success is replayed to
@@ -349,6 +405,8 @@ export class HttpApiServer {
   private startTime = 0;
   private instanceId?: string;
   private pushHandler?: PushHandler;
+  /** Issue #4913: creation-time runtime profile validation/binding. */
+  private runtimeProfileDeclarer?: RuntimeProfileDeclarer;
   private uploadFileHandler?: UploadFileHandler;
   /** Issue #5630: in-flight uploads keyed by idempotencyKey (same-key retries join one delivery). */
   private readonly uploadFileInFlight = new Map<
@@ -366,12 +424,25 @@ export class HttpApiServer {
   setPrivateWorkflowHandler(handler: (request: PrivateWorkflowRequest) => Promise<{ actionId: string }>): void {
     this.privateWorkflowHandler = handler;
   }
+  /** Issue #5549: the standalone subtask entry (CLI `agent_task_*` + built-in skill). */
+  private agentTaskEntry?: Pick<AgentTaskEntry, 'start' | 'result' | 'stop'>;
+  setAgentTaskEntry(entry: Pick<AgentTaskEntry, 'start' | 'result' | 'stop'>): void {
+    this.agentTaskEntry = entry;
+  }
+
+  /** #5591 G1: task question ask entry (binds to a live Goal turn host-side). */
+  private taskQuestionHandler?: TaskQuestionHostHandlers;
+  setTaskQuestionHandler(handlers: TaskQuestionHostHandlers): void {
+    this.taskQuestionHandler = handlers;
+  }
 
   private sendInteractiveHandler?: SendInteractiveHandler;
   private listTempChatsHandler?: ListTempChatsHandler;
 
   /** Issue #5603: structured read-only chat history provider. */
-  private historyQueryHandler?: (options: { chatId: string; days?: number; limit?: number }) => Promise<unknown>;
+  private historyQueryHandler?: (options: { chatId: string; days?: number; limit?: number; backfill?: boolean }) => Promise<unknown>;
+  /** Issue #5763: read-only occurrence ledger lookup (`GET /api/schedule/occurrences`). */
+  private occurrenceQueryHandler?: (query: { taskId: string; at: string }) => Promise<unknown>;
   /** T-089 rework (#5197): research doc comment watch session controller. */
   private researchWatchController?: ResearchWatchController;
   private uploadImageHandler?: UploadImageHandler;
@@ -386,9 +457,16 @@ export class HttpApiServer {
   private wechatRegistrationHealthProvider?: () => WeChatRegistrationHealth;
   private browserIpcStatusProvider?: () => NonNullable<StatusResponse['browserIpc']>;
   private channelCapabilitiesProvider?: (chatId?: string) => ChannelCapabilitySnapshot[];
+  /** Issue #5788 ②: backs GET /api/pending-deliveries. */
+  private pendingDeliveriesProvider?: PendingDeliveriesProvider;
 
   setChannelCapabilitiesProvider(provider: (chatId?: string) => ChannelCapabilitySnapshot[]): void {
     this.channelCapabilitiesProvider = provider;
+  }
+
+  /** Set the reader for GET /api/pending-deliveries (Issue #5788 ②). */
+  setPendingDeliveriesProvider(provider: PendingDeliveriesProvider): void {
+    this.pendingDeliveriesProvider = provider;
   }
   /** Connected SSE clients for topic notifications (Issue #4031) */
   private readonly sseClients = new Set<ServerResponse>();
@@ -444,6 +522,18 @@ export class HttpApiServer {
    */
   setPushHandler(handler: PushHandler): void {
     this.pushHandler = handler;
+  }
+
+  /**
+   * Set the runtime profile declarer (#4913): validates a creation-time
+   * declaration (explicit harness/model/reasoningEffort) against the
+   * configured enabled catalog and durably binds it to the chat. Used by
+   * POST /api/push before the first prompt is routed and by the validate-only
+   * POST /api/agent-runtime probe that group-creation scripts call BEFORE the
+   * group exists.
+   */
+  setRuntimeProfileDeclarer(declarer: RuntimeProfileDeclarer): void {
+    this.runtimeProfileDeclarer = declarer;
   }
 
   /**
@@ -679,6 +769,8 @@ export class HttpApiServer {
     this.addRoute('GET', '/api/health/detailed', this.handleDetailedHealth.bind(this));
     // Issue #4279: REST parity with REST API uploadFile.
     this.addRoute('POST', '/api/upload-file', this.handleUploadFile.bind(this));
+    // Issue #5788 ②: query a channel's "completed, pending delivery" ledger.
+    this.addRoute('GET', '/api/pending-deliveries', this.handlePendingDeliveries.bind(this));
     // Issue #4168 (Phase 1, #4279): REST parity with the REST API `ping` method —
     // a token-exempt (GET) health-check endpoint.
     this.addRoute('GET', '/api/ping', this.handlePing.bind(this));
@@ -686,6 +778,13 @@ export class HttpApiServer {
     this.addRoute('POST', '/api/send-message', this.handleSendMessage.bind(this));
     // Issue #4279: REST parity with REST API sendCard.
     this.addRoute('POST', '/api/private-workflows', this.handlePrivateWorkflow.bind(this));
+    // Issue #5549: standalone subtask entry (CLI `agent_task_*` + built-in skill).
+    // The body names only the chat; actor/source/thread come from the service's own
+    // record of that chat's active verified human turn, so no identity field is read here.
+    this.addRoute('POST', '/api/agent-tasks', this.handleAgentTaskStart.bind(this));
+    this.addRoute('POST', '/api/agent-tasks/result', this.handleAgentTaskResult.bind(this));
+    this.addRoute('POST', '/api/agent-tasks/stop', this.handleAgentTaskStop.bind(this));
+    this.addRoute('POST', '/api/task-questions', this.handleTaskQuestion.bind(this));
     this.addRoute('POST', '/api/send-card', this.handleSendCard.bind(this));
     // Issue #4279: REST parity with REST API sendInteractive.
     this.addRoute('POST', '/api/send-interactive', this.handleSendInteractive.bind(this));
@@ -700,11 +799,13 @@ export class HttpApiServer {
     // event is filtered instead of looping back into the agent.
     this.addRoute('POST', '/api/self-sent/:messageId', this.handleSelfSent.bind(this));
     this.addRoute('POST', '/api/push', this.handlePush.bind(this));
+    this.addRoute('POST', '/api/agent-runtime', this.handleAgentRuntime.bind(this));
     // Issue #4031: SSE endpoint for topic group message notifications
     this.addRoute('GET', '/api/topic-stream', this.handleTopicStream.bind(this));
     // Issue #5603: read-only structured chat history for agents (CLI parity).
     // GET but authRequired: the payload is conversation content, not a health check.
     this.addRoute('GET', '/api/history/query', this.handleHistoryQuery.bind(this), true);
+    this.addRoute('GET', '/api/schedule/occurrences', this.handleScheduleOccurrenceQuery.bind(this), true);
     // T-089 rework (#5197): on-demand research doc comment watch session
     // (`disclaude research watch start|stop|status|add|remove`). The mutating
     // routes are POSTs (token-gated); status is GET but authRequired because it
@@ -717,13 +818,52 @@ export class HttpApiServer {
   }
 
   /** Issue #5603: structured read-only chat history provider. */
-  setHistoryQueryHandler(handler: (options: { chatId: string; days?: number; limit?: number }) => Promise<unknown>): void {
+  setHistoryQueryHandler(handler: (options: { chatId: string; days?: number; limit?: number; backfill?: boolean }) => Promise<unknown>): void {
     this.historyQueryHandler = handler;
+  }
+
+  /** Issue #5763: set the read-only schedule occurrence lookup backend. */
+  setOccurrenceQueryHandler(handler: (query: { taskId: string; at: string }) => Promise<unknown>): void {
+    this.occurrenceQueryHandler = handler;
   }
 
   /** T-089 rework (#5197): set the research doc comment watch session controller. */
   setResearchWatchController(controller: ResearchWatchController): void {
     this.researchWatchController = controller;
+  }
+
+  /**
+   * Issue #5763: `GET /api/schedule/occurrences?taskId=<id>&at=<ISO instant>` —
+   * read-only lookup of ONE scheduled occurrence by task ID and original
+   * scheduled instant (an offset-carrying ISO such as `2026-11-25T08:00:00+08:00`
+   * is accepted). `occurrence` is `null` when the ledger cannot answer (not
+   * wired, or this lifetime recorded no start); an unrecorded instant is
+   * reported as the derived `pending` / `missed` / `unknown` classification —
+   * never a fabricated result. Nothing is re-executed or re-notified.
+   */
+  private async handleScheduleOccurrenceQuery(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.occurrenceQueryHandler) {
+      this.sendJson(res, 503, { ok: false, message: 'schedule occurrence handler not configured' });
+      return;
+    }
+    const url = new URL(req.url ?? '/', `http://${req.headers.host}`);
+    const taskId = url.searchParams.get('taskId')?.trim();
+    const at = url.searchParams.get('at')?.trim();
+    if (!taskId || !at) {
+      this.sendJson(res, 400, { ok: false, message: 'taskId and at query parameters are required' });
+      return;
+    }
+    if (Number.isNaN(Date.parse(at))) {
+      this.sendJson(res, 400, { ok: false, message: 'at must be an ISO instant, e.g. 2026-11-25T08:00:00+08:00' });
+      return;
+    }
+    try {
+      const occurrence = await this.occurrenceQueryHandler({ taskId, at });
+      this.sendJson(res, 200, { ok: true, occurrence: occurrence ?? null });
+    } catch (err) {
+      logger.error({ err }, 'schedule occurrence query handler error');
+      this.sendJson(res, 500, { ok: false, message: err instanceof Error ? err.message : 'schedule occurrence query failed' });
+    }
   }
 
   private async handleHistoryQuery(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -739,11 +879,14 @@ export class HttpApiServer {
     }
     const days = Number.parseInt(url.searchParams.get('days') ?? '', 10);
     const limit = Number.parseInt(url.searchParams.get('limit') ?? '', 10);
+    // Issue #5771: `backfill=1` asks for the channel-listed messages missing locally.
+    const backfill = url.searchParams.get('backfill');
     try {
       const result = await this.historyQueryHandler({
         chatId,
         ...(Number.isInteger(days) && days > 0 ? { days } : {}),
         ...(Number.isInteger(limit) && limit > 0 ? { limit } : {}),
+        ...(backfill === '1' || backfill === 'true' ? { backfill: true } : {}),
       });
       this.sendJson(res, 200, { ok: true, ...result as object });
     } catch (err) {
@@ -1112,20 +1255,86 @@ export class HttpApiServer {
       return;
     }
 
-    const { chatId, message } = parsed as { chatId: string; message: string };
+    const { chatId, message, runtime } = parsed as { chatId: string; message: string; runtime?: unknown };
 
     if (!chatId || !message) {
       this.sendJson(res, 400, { ok: false, message: 'chatId and message must be non-empty' });
       return;
     }
 
+    // Issue #4913: bind the declared runtime BEFORE routing the first prompt,
+    // so the chat's first turn already runs on the selected runtime. A failed
+    // resolution rejects the push — no prompt is delivered on a fallback.
+    let profile: RuntimeProfileDeclarerResult | undefined;
+    if (runtime !== undefined) {
+      if (!this.runtimeProfileDeclarer) {
+        this.sendJson(res, 503, { ok: false, message: 'Runtime profiles are not available on this node' });
+        return;
+      }
+      try {
+        profile = await this.runtimeProfileDeclarer(chatId, runtime, 'http-push');
+      } catch (error) {
+        this.sendJson(res, 400, { ok: false, message: error instanceof Error ? error.message : 'Invalid runtime declaration' });
+        return;
+      }
+      if (!profile.ok) {
+        this.sendJson(res, 422, { ok: false, message: profile.error });
+        return;
+      }
+    }
+
     try {
       await this.pushHandler(chatId, message);
-      this.sendJson(res, 200, { ok: true, message: 'Push accepted' });
+      this.sendJson(res, 200, {
+        ok: true,
+        message: 'Push accepted',
+        ...(profile?.ok ? { profile: profile.active } : {}),
+      });
     } catch (err) {
       logger.error({ err, chatId }, 'Push handler error');
       const msg = err instanceof Error ? err.message : 'Push failed';
       this.sendJson(res, 500, { ok: false, message: msg });
+    }
+  }
+
+  /**
+   * POST /api/agent-runtime — validate-only probe (Issue #4913).
+   *
+   * Group-creation scripts call this BEFORE the group exists so an
+   * incompatible or unsupported declaration aborts creation with an
+   * actionable error instead of producing a half-configured active group.
+   * Body: { runtime: { harness, model, reasoningEffort } }.
+   */
+  private async handleAgentRuntime(
+    req: IncomingMessage,
+    res: ServerResponse,
+    _params: Record<string, string>
+  ): Promise<void> {
+    if (!this.runtimeProfileDeclarer) {
+      this.sendJson(res, 503, { ok: false, message: 'Runtime profiles are not available on this node' });
+      return;
+    }
+    let parsed: { runtime?: unknown; chatId?: unknown };
+    try {
+      parsed = JSON.parse(await readBody(req)) as typeof parsed;
+    } catch {
+      this.sendJson(res, 400, { ok: false, message: 'Invalid JSON body' });
+      return;
+    }
+    if (parsed.runtime === undefined) {
+      this.sendJson(res, 400, { ok: false, message: 'Required field: runtime' });
+      return;
+    }
+    try {
+      const result = await this.runtimeProfileDeclarer(
+        typeof parsed.chatId === 'string' && parsed.chatId ? parsed.chatId : 'validate-only',
+        parsed.runtime,
+        'agent-runtime-validate',
+        { persist: false }
+      );
+      this.sendJson(res, result.ok ? 200 : 422, result.ok ? { ok: true, profile: result.active } : { ok: false, message: result.error });
+    } catch (error) {
+      this.sendJson(res, 400, { ok: false, message: error instanceof Error ? error.message : 'Invalid runtime declaration' });
     }
   }
 
@@ -1139,6 +1348,39 @@ export class HttpApiServer {
    * already readable on the host (exact REST API parity, no transfer needed).
    * Response: `{ ok: true, success, fileKey?, fileType?, fileName?, fileSize? }`.
    */
+  /**
+   * Issue #5788 ②: GET /api/pending-deliveries?channelId=<id>[&peer=<peer>]
+   * lists what the channel recorded as generated-but-refused, so a caller can
+   * tell "not yet delivered" from "delivered". Read-only: it never re-sends.
+   * `channelId` is required (a peer id is only meaningful inside one channel);
+   * an unsupported channel is 404, a missing reader is 503.
+   */
+  private async handlePendingDeliveries(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const query = new URL(req.url ?? '/', `http://${req.headers.host}`).searchParams;
+    const channelId = query.get('channelId')?.trim() || '';
+    const peer = query.get('peer')?.trim() || undefined;
+    if (!channelId) {
+      this.sendJson(res, 400, { ok: false, code: 'channel_required', message: 'channelId query parameter is required' });
+      return;
+    }
+    if (!this.pendingDeliveriesProvider) {
+      this.sendJson(res, 503, { ok: false, message: 'Pending-delivery lookup is unavailable' });
+      return;
+    }
+    try {
+      const deliveries = await this.pendingDeliveriesProvider(channelId, peer);
+      if (deliveries === undefined) {
+        this.sendJson(res, 404, { ok: false, code: 'channel_unsupported', channelId, message: `Channel "${channelId}" has no pending-delivery ledger` });
+        return;
+      }
+      this.sendJson(res, 200, { ok: true, channelId, deliveries });
+    } catch (err) {
+      logger.error({ err, channelId }, 'pending-deliveries handler error');
+      const msg = err instanceof Error ? err.message : 'pending-deliveries lookup failed';
+      this.sendJson(res, 500, { ok: false, message: msg });
+    }
+  }
+
   private async handleUploadFile(
     req: IncomingMessage,
     res: ServerResponse,
@@ -1204,6 +1446,28 @@ export class HttpApiServer {
       );
       this.sendJson(res, 200, { ok: true, ...result });
     } catch (err) {
+      // Issue #5788 ①: a channel's LOCAL attachment-ceiling rejection is a
+      // structured 4xx (413), not a 500. The file never reached the platform,
+      // so the caller gets the published limit and the actual size and can
+      // tell the user "too large" instead of retrying a "server failure".
+      if (err instanceof AppError && err.context?.code === 'attachment_too_large') {
+        const { limitBytes, actualBytes, channel } = err.context as {
+          limitBytes?: number;
+          actualBytes?: number;
+          channel?: string;
+        };
+        logger.warn({ chatId: raw.chatId, limitBytes, actualBytes, channel }, 'uploadFile rejected: attachment too large');
+        this.sendJson(res, 413, {
+          ok: false,
+          code: 'attachment_too_large',
+          message: err.message,
+          userMessage: err.userMessage,
+          limitBytes,
+          actualBytes,
+          channel,
+        });
+        return;
+      }
       logger.error({ err, chatId: raw.chatId }, 'uploadFile handler error');
       const msg = err instanceof Error ? err.message : 'uploadFile failed';
       this.sendJson(res, 500, { ok: false, message: msg });
@@ -1396,6 +1660,83 @@ export class HttpApiServer {
     if (!isPrivateWorkflowRequest(body)) {this.sendJson(res, 400, { ok: false, message: 'Invalid private workflow request' }); return;}
     try {this.sendJson(res, 200, { ok: true, ...await this.privateWorkflowHandler(body) });}
     catch {this.sendJson(res, 500, { ok: false, message: 'Private workflow request failed' });}
+  }
+
+  /**
+   * Issue #5549: POST /api/agent-tasks — start a subtask under the chat's active
+   * verified turn. The body is passed to the entry unchanged: the entry, not the
+   * transport, is where identity fields are refused, so REST and CLI share one rule.
+   */
+  private async handleAgentTaskStart(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // Starts executable work with the identity of a verified human turn: never in unauthenticated API mode.
+    if (!this.config.apiToken) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks require API authentication' }); return;}
+    const entry = this.agentTaskEntry;
+    if (!entry) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks unavailable' }); return;}
+    const body = await this.readOptionalJsonObject(req, res);
+    if (!body) { return; }
+    await this.answerAgentTask(res, () => entry.start(body));
+  }
+
+  /** Issue #5549: POST /api/agent-tasks/result — `{chatId, id, wait?}`; running until the native turn settles. */
+  private async handleAgentTaskResult(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.config.apiToken) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks require API authentication' }); return;}
+    const entry = this.agentTaskEntry;
+    if (!entry) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks unavailable' }); return;}
+    const body = await this.readOptionalJsonObject(req, res);
+    if (!body) { return; }
+    const target = agentTaskTarget(body, true);
+    if ('error' in target) { this.sendJson(res, 400, { ok: false, code: 'invalid-request', message: target.error }); return; }
+    const { chatId, id } = target;
+    await this.answerAgentTask(res, () => entry.result(id, chatId, target.wait === undefined ? {} : { wait: target.wait }));
+  }
+
+  /** Issue #5549: POST /api/agent-tasks/stop — `{chatId, id}`; stops only that task. */
+  private async handleAgentTaskStop(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.config.apiToken) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks require API authentication' }); return;}
+    const entry = this.agentTaskEntry;
+    if (!entry) {this.sendJson(res, 503, { ok: false, message: 'Agent tasks unavailable' }); return;}
+    const body = await this.readOptionalJsonObject(req, res);
+    if (!body) { return; }
+    const target = agentTaskTarget(body, false);
+    if ('error' in target) { this.sendJson(res, 400, { ok: false, code: 'invalid-request', message: target.error }); return; }
+    await this.answerAgentTask(res, () => Promise.resolve(entry.stop(target.id, target.chatId)));
+  }
+
+  /** Issue #5549: entry error code → HTTP status. Only code+message leave the service;
+   * entry messages name nothing outside the request. */
+  private async answerAgentTask(res: ServerResponse, run: () => Promise<object>): Promise<void> {
+    try {
+      this.sendJson(res, 200, { ok: true, ...await run() });
+    } catch (err) {
+      if (err instanceof AgentTaskEntryError) {
+        this.sendJson(res, AGENT_TASK_ERROR_STATUS[err.code], { ok: false, code: err.code, message: err.message });
+        return;
+      }
+      logger.error({ err }, 'agent task request failed');
+      this.sendJson(res, 500, { ok: false, code: 'internal', message: 'Agent task request failed' });
+    }
+  }
+
+  /**
+   * POST /api/task-questions handler (#5591 G1) — the ask half only; answers
+   * arrive solely through the verified Feishu card callback. The body's
+   * identity fields are a claim the host checks against live Goal bindings,
+   * so this route selects who is asked and never runs unauthenticated. Only
+   * the host's own admission verdict (409/503 with a constant reason) is
+   * reflected; channel and SDK failures stay opaque.
+   */
+  private async handleTaskQuestion(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (!this.config.apiToken) {this.sendJson(res, 503, { ok: false, message: 'Task questions require API authentication' }); return;}
+    if (!this.taskQuestionHandler) {this.sendJson(res, 503, { ok: false, message: 'Task questions unavailable' }); return;}
+    let body: unknown;
+    try {body = JSON.parse(await readBody(req));}
+    catch {this.sendJson(res, 400, { ok: false, message: 'Invalid task question request' }); return;}
+    if (!isTaskQuestionAskRequest(body)) {this.sendJson(res, 400, { ok: false, message: 'Invalid task question request' }); return;}
+    try {this.sendJson(res, 200, { ok: true, record: await this.taskQuestionHandler.ask(body) });}
+    catch (error) {
+      if (error instanceof TaskQuestionRequestError) {this.sendJson(res, error.status, { ok: false, reason: error.reason, message: error.message }); return;}
+      this.sendJson(res, 500, { ok: false, message: 'Task question request failed' });
+    }
   }
 
   private async handleSendCard(

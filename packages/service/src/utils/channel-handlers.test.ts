@@ -13,6 +13,7 @@ import {
   createDefaultMessageHandler,
   createChannelApiHandlers,
 } from './channel-handlers.js';
+import { currentDeliveryTaskId, runWithDeliveryTaskId } from '../agents/delivery-task-context.js';
 import type { IChannel, IncomingMessage, MessageRouter } from '@disclaude/core';
 import type { WiredContext } from '../channel-lifecycle-manager.js';
 
@@ -126,6 +127,20 @@ describe('createChannelCallbacksFactory', () => {
       text: 'Hello!',
       threadId: undefined,
     });
+  });
+
+  it('sendMessage names the delivery task on the outgoing message only inside a delivery scope (#5788 ②)', async () => {
+    const factory = createChannelCallbacksFactory(channel, mockLogger);
+    const callbacks = factory('chat-001');
+    await runWithDeliveryTaskId('run-1', () => callbacks.sendMessage('chat-001', 'done'));
+    await callbacks.sendMessage('chat-001', 'outside');
+    const sent = vi.mocked(channel.sendMessage).mock.calls.map(([message]) => message);
+    expect(sent[0]).toMatchObject({ text: 'done', taskId: 'run-1' });
+    expect(sent[1]).toMatchObject({ text: 'outside' });
+    expect(sent[1]).not.toHaveProperty('taskId');
+    // Async scope only: a later tick outside the chain sees no task.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(currentDeliveryTaskId()).toBeUndefined();
   });
 
   it('preserves a platform-issued message ID through the common API handler', async () => {
@@ -276,7 +291,7 @@ describe('createDefaultMessageHandler', () => {
     }));
     expect(controlHandler).toHaveBeenCalledWith(expect.objectContaining({
       type: 'agent', chatId: 'peer@im.wechat', actorId: 'user@im.wechat', sourceMessageId: 'wx-1',
-      threadRootId: 'wx-topic', data: { subcommand: 'use', preset: 'assistant' },
+      threadRootId: 'wx-topic', data: { subcommand: 'use', harness: 'assistant' },
     }));
     expect(channel.sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       chatId: 'peer@im.wechat', threadId: 'wx-topic', text: 'switched',

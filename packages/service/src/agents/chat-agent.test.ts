@@ -155,9 +155,11 @@ vi.mock('../services/debug-group-service.js', () => ({
 }));
 
 import { ChatAgent, HEARTBEAT_TIMER_SILENCE_MS, PROGRESS_HEARTBEAT_TICK_MS } from './chat-agent.js';
+import { currentDeliveryTaskId } from './delivery-task-context.js';
 import { WeChatApiError } from '../channels/wechat/api-client.js';
 import { createChannelCallbacksFactory, createDefaultMessageHandler } from '../utils/channel-handlers.js';
 import { registerFeishuInputSource, readVerifiedInputSource } from './input-provenance.js';
+import { readActiveVerifiedTurn } from './verified-turn.js';
 import type { WiredContext } from '../channel-lifecycle-manager.js';
 import { MessageRouter, TurnSupersededError, LiveInputRejectedError,
   type IChannel, type OutgoingMessage, type IncomingMessage, type StreamingUserMessage } from '@disclaude/core';
@@ -446,6 +448,76 @@ describe('ChatAgent (service)', () => {
           inputMessageId: 'om-media-file', sourceMessageId: 'om-media', threadRootId: 'om-topic' });
         expect(input.message.content).not.toContain('verifiedFeishuInput');
       } finally { finish?.(); agent.reset(); ChatAgent.prototype.dispose.call(agent); }
+    });
+
+    it('serves a verified human turn only while its native turn runs, never a queued input (Issue #5549)', async () => {
+      let firstTurnEvent!: () => void;
+      let endFirstTurn!: () => void;
+      const agent = chatAgent;
+      (agent as any).createQueryStream = () => ({ handle: { close: vi.fn(), cancel: vi.fn() },
+        iterator: (async function* () {
+          await new Promise<void>(resolve => { firstTurnEvent = resolve; });
+          yield { parsed: { type: 'text', content: 'working' }, raw: {} };
+          await new Promise<void>(resolve => { endFirstTurn = resolve; });
+          yield { parsed: { type: 'result', content: '✅ Complete' }, raw: {} };
+        })() });
+      const agentPool = { getOrCreateChatAgent: () => agent };
+      const router = new MessageRouter({ handler: new AgentPoolMessageHandler({ agentPool,
+        callbacksFactory: () => callbacks, logger: (agent as any).logger }) });
+      const channel = { sendMessage: vi.fn() } as unknown as IChannel;
+      const context = { inputMessageRouter: router, agentPool, callbacks: () => callbacks,
+        logger: (agent as any).logger } as unknown as WiredContext;
+      const handle = createDefaultMessageHandler(channel, context, { channelName: 'Feishu' });
+      const incoming = (messageId: string, userId: string, content: string): IncomingMessage =>
+        ({ messageId, chatId: 'oc_test_chat', userId, content, messageType: 'text' });
+      const first = incoming('om-turn-first', 'ou-first-actor', 'Run the check');
+      const second = incoming('om-turn-second', 'ou-second-actor', 'Then run the other one');
+      registerFeishuInputSource(first, 'om-turn-first-source', 'user');
+      registerFeishuInputSource(second, 'om-turn-second-source', 'user');
+      try {
+        await handle(first);
+        await vi.waitFor(() => expect((agent as any).channel.push).toHaveBeenCalledOnce());
+        // Queued for the iterator but not yet taken up: no turn is being served.
+        expect(readActiveVerifiedTurn('oc_test_chat')).toBeUndefined();
+        firstTurnEvent();
+        await vi.waitFor(() => expect(readActiveVerifiedTurn('oc_test_chat')).toMatchObject(
+          { chatId: 'oc_test_chat', actorId: 'ou-first-actor', sourceMessageId: 'om-turn-first-source' }));
+        await handle(second);
+        await vi.waitFor(() => expect((agent as any).channel.push).toHaveBeenCalledTimes(2));
+        // The second input waits behind the running turn and must not replace its identity.
+        expect(readActiveVerifiedTurn('oc_test_chat')).toMatchObject({ actorId: 'ou-first-actor' });
+        endFirstTurn();
+        // The settled turn is no longer served: a later CLI call cannot ride on it.
+        await vi.waitFor(() => expect(readActiveVerifiedTurn('oc_test_chat')).toBeUndefined());
+      } finally {
+        firstTurnEvent?.(); endFirstTurn?.();
+        (agent as any).activeTurnMessageId = undefined;
+        agent.reset(); ChatAgent.prototype.dispose.call(agent);
+      }
+    });
+
+    it('never registers a turn whose input carries no verified source (Issue #5549)', async () => {
+      const cb = { ...createMockCallbacks(), requestAgentInput: vi.fn().mockResolvedValue(undefined) };
+      const agent = new ChatAgent({ chatId: 'unverified-chat', callbacks: cb, apiKey: 'test', model: 'test' });
+      let firstTurnEvent!: () => void;
+      let endTurn!: () => void;
+      (agent as any).createQueryStream = () => ({ handle: { close: vi.fn(), cancel: vi.fn() },
+        iterator: (async function* () {
+          await new Promise<void>(resolve => { firstTurnEvent = resolve; });
+          yield { parsed: { type: 'text', content: 'working' }, raw: {} };
+          await new Promise<void>(resolve => { endTurn = resolve; });
+          yield { parsed: { type: 'result', content: '✅ Complete' }, raw: {} };
+        })() });
+      try {
+        // A sender ID without an in-process verified source is only a label.
+        await agent.processMessage({ chatId: 'unverified-chat', payload: 'Run the check', messageId: 'om-unverified',
+          senderOpenId: 'ou-claimed-actor' });
+        firstTurnEvent();
+        await vi.waitFor(() => expect((agent as any).activeTurnMessageId).toBe('om-unverified'));
+        expect(readActiveVerifiedTurn('unverified-chat')).toBeUndefined();
+        endTurn();
+        await vi.waitFor(() => expect((agent as any).activeTurnMessageId).toBeUndefined());
+      } finally { firstTurnEvent?.(); endTurn?.(); agent.reset(); ChatAgent.prototype.dispose.call(agent); }
     });
 
     it('rejects asynchronous questions for a one-shot task before claiming card delivery', async () => {
@@ -1680,6 +1752,193 @@ describe('ChatAgent (service)', () => {
         await agent.processMessage(input('task-B'));
         expect(steer).not.toHaveBeenCalled();
         expect(push).toHaveBeenCalledTimes(1);
+      } finally { dispose(agent); }
+    });
+  });
+
+  describe('turn-start-window supplements (#5758)', () => {
+    /** Next turn admitted (image turn queued at the FIFO head) but its first
+     * SDK event has not arrived: activeTurnMessageId is unassigned, so a text
+     * supplement in that window cannot steer yet and would queue as its own
+     * turn — the model then re-asks the question it already answered.
+     * `headThreadKey=null` leaves the head turn's thread identity unrecorded
+     * (legacy/unknown owner). */
+    function turnStartWindow(headThreadKey: string | null = 'root-B') {
+      const callbacks = createMockCallbacks();
+      const agent = new ChatAgent({ chatId: 'window-chat', callbacks, agentBackend: 'codex' as any, apiKey: 'test', model: 'test' });
+      const push = vi.fn().mockReturnValue(true);
+      const steer = vi.fn().mockResolvedValue({ turnId: 'native-A' });
+      Object.assign(agent as any, { channel: { push, close: vi.fn() }, queryHandle: { close: vi.fn(), cancel: vi.fn(), steer },
+        isSessionActive: true, isProcessingMessage: true, activeTurnMessageId: undefined,
+        isAgentTeamsEnabled: () => false,
+        lastTurnMessage: { chatId: 'window-chat', payload: 'image turn', messageId: 'img-turn' } });
+      (agent as any).historyManager.firstMessageHistoryLoaded = true;
+      (agent as any).createTurnCompletion('img-turn');
+      (agent as any).pendingTurnMessageIds = ['img-turn'];
+      (agent as any).pendingTurnAnchors = ['root-B'];
+      if (headThreadKey !== null) { (agent as any).turnStartThreadKeys.set('img-turn', headThreadKey); }
+      return { agent, callbacks, push, steer };
+    }
+    const input = (messageId = 'supp-1', threadRootId = 'root-B') =>
+      ({ chatId: 'window-chat', payload: messageId, messageId, threadRootId });
+    const dispose = (agent: ChatAgent) => ChatAgent.prototype.dispose.call(agent);
+    /** The head turn's first SDK event: consume its anchor, adopt its id. */
+    const firstEvent = (agent: ChatAgent): void => {
+      (agent as any).pendingTurnMessageIds.shift();
+      (agent as any).pendingTurnAnchors.shift();
+      (agent as any).activeTurnMessageId = 'img-turn';
+    };
+
+    it('steers a window supplement exactly once at first-event capability and settles its queued row', async () => {
+      const { agent, callbacks, push, steer } = turnStartWindow();
+      try {
+        await agent.processMessage(input());
+        // Registration: the supplement keeps its queued FIFO row (status quo
+        // on any failure) plus one deferred candidate; the user still gets the
+        // ordinary queue receipt.
+        expect((agent as any).deferredLiveInputs.has('supp-1')).toBe(true);
+        expect((agent as any).pendingTurnMessageIds).toEqual(['img-turn', 'supp-1']);
+        expect(push).toHaveBeenCalledTimes(1);
+        expect(steer).not.toHaveBeenCalled();
+        expect(callbacks.sendMessage.mock.calls[0]?.[1]).toContain('已排队');
+        firstEvent(agent);
+        await (agent as any).flushDeferredLiveInputs();
+        expect(steer).toHaveBeenCalledExactlyOnceWith('supp-1');
+        expect((agent as any).deferredLiveInputs.size).toBe(0);
+        // The steered row never dequeues twice: removed from the FIFO and
+        // settled here, finishing with its own recorded anchor.
+        expect((agent as any).pendingTurnMessageIds).toEqual([]);
+        await agent.turnCompleteFor('supp-1');
+        expect(callbacks.onDone).toHaveBeenCalledExactlyOnceWith('window-chat', 'root-B');
+        // One shot per candidate: a later anchor must not steer it again.
+        await (agent as any).flushDeferredLiveInputs();
+        expect(steer).toHaveBeenCalledTimes(1);
+        // Receipts stay unified #5713: exactly one queue receipt at enqueue
+        // and one supplement receipt from the steered delivery.
+        const receipts = callbacks.sendMessage.mock.calls.map(call => call[1] as string);
+        expect(receipts.filter(text => text.includes('已排队'))).toHaveLength(1);
+        expect(receipts.filter(text => text.includes('已交给当前运行的回合'))).toHaveLength(1);
+      } finally { dispose(agent); }
+    });
+
+    it('keeps the queued-turn status quo when the deferred retry is explicitly rejected', async () => {
+      const { agent, callbacks, steer } = turnStartWindow();
+      steer.mockRejectedValue(new LiveInputRejectedError('backend cannot take live input now'));
+      try {
+        await agent.processMessage(input());
+        firstEvent(agent);
+        await (agent as any).flushDeferredLiveInputs();
+        expect(steer).toHaveBeenCalledTimes(1);
+        // Fail-closed retry: the FIFO row survives to run as its own turn.
+        expect((agent as any).pendingTurnMessageIds).toEqual(['supp-1']);
+        expect((agent as any).deferredLiveInputs.size).toBe(0);
+        let settled = false;
+        const completion = agent.turnCompleteFor('supp-1')!.then(() => { settled = true; });
+        await new Promise(resolve => { setTimeout(resolve, 0); });
+        expect(settled).toBe(false);
+        expect(callbacks.onDone).not.toHaveBeenCalled();
+        (agent as any).resolveTurn('supp-1');
+        await completion;
+      } finally { dispose(agent); }
+    });
+
+    it('does not defer without steer capability and stays a plain queued turn', async () => {
+      const { agent, push } = turnStartWindow();
+      (agent as any).queryHandle = { close: vi.fn(), cancel: vi.fn() };
+      try {
+        await agent.processMessage(input());
+        expect((agent as any).deferredLiveInputs.size).toBe(0);
+        expect(push).toHaveBeenCalledTimes(1);
+        firstEvent(agent);
+        await (agent as any).flushDeferredLiveInputs();
+        expect(push).toHaveBeenCalledTimes(1);
+      } finally { dispose(agent); }
+    });
+
+    it('keeps the direct steer path once the turn is already steerable', async () => {
+      const { agent, push, steer } = turnStartWindow();
+      (agent as any).activeTurnMessageId = 'img-turn';
+      try {
+        await agent.processMessage(input());
+        expect(steer).toHaveBeenCalledExactlyOnceWith('supp-1');
+        expect(push).not.toHaveBeenCalled();
+        expect((agent as any).deferredLiveInputs.size).toBe(0);
+      } finally { dispose(agent); }
+    });
+
+    it('never defers the attachment-only turn itself', async () => {
+      const { agent } = turnStartWindow();
+      try {
+        await agent.processMessage({ chatId: 'window-chat', payload: '用户上传了一个图片：image_k',
+          messageId: 'img-att', attachments: [{ id: 'att-image-k', fileName: 'image_k.png', source: 'user' as const,
+            localPath: '/tmp/image_k.png', createdAt: 1 }], attachmentOnly: true, threadRootId: 'root-B' });
+        expect((agent as any).deferredLiveInputs.size).toBe(0);
+        expect((agent as any).pendingTurnMessageIds).toEqual(['img-turn', 'img-att']);
+      } finally { dispose(agent); }
+    });
+
+    it('drops deferred candidates across reset and dispose', async () => {
+      const { agent, steer } = turnStartWindow();
+      try {
+        await agent.processMessage(input());
+        expect((agent as any).deferredLiveInputs.size).toBe(1);
+        agent.reset();
+        expect((agent as any).deferredLiveInputs.size).toBe(0);
+        firstEvent(agent);
+        await (agent as any).flushDeferredLiveInputs();
+        expect(steer).not.toHaveBeenCalled();
+      } finally { dispose(agent); }
+      const disposed = turnStartWindow();
+      await disposed.agent.processMessage(input());
+      ChatAgent.prototype.dispose.call(disposed.agent);
+      expect((disposed.agent as any).deferredLiveInputs.size).toBe(0);
+      firstEvent(disposed.agent);
+      await (disposed.agent as any).flushDeferredLiveInputs();
+      expect(disposed.steer).not.toHaveBeenCalled();
+    });
+
+    it('never defers a supplement from another topic, but fails open on an unknown head', async () => {
+      const other = turnStartWindow('root-A');
+      try {
+        await other.agent.processMessage(input('task-C', 'root-C'));
+        expect((other.agent as any).deferredLiveInputs.size).toBe(0);
+        expect((other.agent as any).pendingTurnMessageIds).toEqual(['img-turn', 'task-C']);
+      } finally { dispose(other.agent); }
+      const unknown = turnStartWindow(null);
+      try {
+        await unknown.agent.processMessage(input('task-C', 'root-C'));
+        expect((unknown.agent as any).deferredLiveInputs.has('task-C')).toBe(true);
+      } finally { dispose(unknown.agent); }
+    });
+
+    it('registers a redelivered duplicate event only once', async () => {
+      const { agent, steer } = turnStartWindow();
+      try {
+        const first = input();
+        await agent.processMessage(first);
+        await agent.processMessage(input());
+        expect((agent as any).deferredLiveInputs.size).toBe(1);
+        expect((agent as any).deferredLiveInputs.get('supp-1').params).toBe(first);
+        firstEvent(agent);
+        await (agent as any).flushDeferredLiveInputs();
+        expect(steer).toHaveBeenCalledTimes(1);
+      } finally { dispose(agent); }
+    });
+
+    it('settles an unconfirmed deferred retry as a failed turn without queue replay', async () => {
+      const { agent, callbacks, push, steer } = turnStartWindow();
+      steer.mockRejectedValue(new Error('Native ACK timed out'));
+      try {
+        await agent.processMessage(input());
+        firstEvent(agent);
+        await (agent as any).flushDeferredLiveInputs();
+        expect(steer).toHaveBeenCalledTimes(1);
+        await expect(agent.turnCompleteFor('supp-1')).rejects.toThrow('delivery is unconfirmed');
+        // The row never dequeues a second copy, and nothing is resubmitted.
+        expect((agent as any).pendingTurnMessageIds).toEqual([]);
+        expect(push).toHaveBeenCalledTimes(1);
+        expect(callbacks.onDone).not.toHaveBeenCalled();
+        expect(callbacks.sendMessage.mock.calls.some(call => (call[1] as string).includes('未收到后端确认'))).toBe(true);
       } finally { dispose(agent); }
     });
   });
@@ -8526,6 +8785,175 @@ describe('Issue #5719 (T-102): timer-backstop heartbeat and accounted progress d
       cleanup(agent);
       await vi.runOnlyPendingTimersAsync();
       vi.useRealTimers();
+    }
+  });
+});
+
+describe('Issue #5762 (T-120): heartbeat carries a one-line "最近在做" brief', () => {
+  const SECRET = 'SECRET-TOKEN-T120';
+  const makeAgent = (extra: Record<string, unknown> = {}) => {
+    const cb = createMockCallbacks();
+    const agent = new ChatAgent({
+      chatId: 'hb-chat', callbacks: cb, apiKey: 'test-key', model: 'test-model',
+      apiProtocol: 'anthropic', apiBaseUrl: 'https://api.example.com', ...extra,
+    });
+    (agent as any).isAgentTeamsEnabled = () => false;
+    return { agent, cb };
+  };
+  const cleanup = async (agent: ChatAgent) => {
+    agent.reset();
+    ChatAgent.prototype.dispose.call(agent);
+    await vi.runOnlyPendingTimersAsync();
+    vi.useRealTimers();
+  };
+  const sentTexts = (cb: ReturnType<typeof createMockCallbacks>) =>
+    cb.sendMessage.mock.calls.map((call: unknown[]) => call[1]).filter((text): text is string => typeof text === 'string');
+  const heartbeatsOf = (cb: ReturnType<typeof createMockCallbacks>) => sentTexts(cb).filter(text => text.includes('⏳'));
+  const heartbeatRows = (agent: ChatAgent) =>
+    (agent as any).logger.info.mock.calls.map(([record]: any[]) => record).filter((record: any) => record?.heartbeatIndex !== undefined);
+  // A narration-silent backend: an in-progress todo, then a Bash call whose
+  // body carries a credential but whose description is public-safe.
+  const scenario = async function* () {
+    yield { parsed: { type: 'tool_use', content: 'x', metadata: { toolName: 'TodoWrite', toolInput: { todos: [{ content: '修复 390px 表格溢出', status: 'in_progress' }] } } } };
+    vi.setSystemTime(Date.now() + 6 * 60_000);
+    yield { parsed: { type: 'tool_use', content: 'x', metadata: { toolName: 'Bash', toolInput: { command: `curl -H "Authorization: Bearer ${SECRET}"`, description: '校验调色板对比度' } } } };
+  };
+
+  it('default (labels) adds one bounded line from whitelisted tool metadata; the command body never shows', async () => {
+    vi.useFakeTimers();
+    const { agent, cb } = makeAgent();
+    (agent as any).createQueryStream.mockReturnValue({ handle: { close: vi.fn(), cancel: vi.fn() }, iterator: scenario() });
+    try {
+      await agent.processMessage({ chatId: 'hb-chat', payload: '长任务', messageId: 't120-1' });
+      await agent.turnCompleteFor('t120-1')?.catch(() => { /* iterator ends without a result */ });
+      const heartbeats = heartbeatsOf(cb);
+      expect(heartbeats).toHaveLength(1);
+      const lines = (heartbeats[0] ?? '').split('\n');
+      expect(lines).toHaveLength(3);
+      expect(lines[1]).toBe('最近在做：修复 390px 表格溢出 → 校验调色板对比度（TodoWrite×1、Bash×1）');
+      expect((lines[1] ?? '').length).toBeLessThanOrEqual(80);
+      expect(heartbeats[0]).not.toContain(SECRET);
+      expect(heartbeats[0]).not.toContain('curl');
+      // Trigger/throttle wording is untouched (#5654/#5719).
+      expect(lines[0]).toContain('期间完成 2 次工具调用');
+      expect(lines[2]).toBe('无需干预，结果产出后会自动回复。');
+      const rows = heartbeatRows(agent);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].briefSource).toBe('bash-desc');
+      expect(rows[0].briefLength).toBe((lines[1] ?? '').length);
+      // kind + length only — the brief text never reaches the log (#4774).
+      expect(JSON.stringify((agent as any).logger.info.mock.calls)).not.toContain('校验调色板对比度');
+    } finally {
+      await cleanup(agent);
+    }
+  });
+
+  it('progressHeartbeat.detail=tools publishes the tool mix only', async () => {
+    vi.useFakeTimers();
+    const { agent, cb } = makeAgent({ progressHeartbeatDetail: 'tools' });
+    (agent as any).createQueryStream.mockReturnValue({ handle: { close: vi.fn(), cancel: vi.fn() }, iterator: scenario() });
+    try {
+      await agent.processMessage({ chatId: 'hb-chat', payload: '长任务', messageId: 't120-2' });
+      await agent.turnCompleteFor('t120-2')?.catch(() => { /* iterator ends without a result */ });
+      const heartbeats = heartbeatsOf(cb);
+      expect(heartbeats).toHaveLength(1);
+      expect((heartbeats[0] ?? '').split('\n')[1]).toBe('最近在做：TodoWrite×1、Bash×1');
+      expect(heartbeatRows(agent)[0].briefSource).toBe('tool-mix');
+    } finally {
+      await cleanup(agent);
+    }
+  });
+
+  it('progressHeartbeat.detail=off keeps the pre-#5762 heartbeat text exactly', async () => {
+    vi.useFakeTimers();
+    const { agent, cb } = makeAgent({ progressHeartbeatDetail: 'off' });
+    (agent as any).createQueryStream.mockReturnValue({ handle: { close: vi.fn(), cancel: vi.fn() }, iterator: scenario() });
+    try {
+      await agent.processMessage({ chatId: 'hb-chat', payload: '长任务', messageId: 't120-3' });
+      await agent.turnCompleteFor('t120-3')?.catch(() => { /* iterator ends without a result */ });
+      const heartbeats = heartbeatsOf(cb);
+      expect(heartbeats).toHaveLength(1);
+      expect(heartbeats[0]).not.toContain('最近在做：');
+      expect(heartbeats[0]).not.toContain('\n');
+      expect(heartbeats[0]?.endsWith('无需干预，结果产出后会自动回复。')).toBe(true);
+      expect(heartbeatRows(agent)[0]).toMatchObject({ briefSource: 'off', briefLength: 0 });
+    } finally {
+      await cleanup(agent);
+    }
+  });
+
+  it('timer backstop names the awaited tool once no call completed in the window (#5719)', async () => {
+    vi.useFakeTimers();
+    const { agent, cb } = makeAgent();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    (agent as any).createQueryStream.mockReturnValue({
+      handle: { close: vi.fn(), cancel: vi.fn() },
+      iterator: (async function* () {
+        yield { parsed: { type: 'tool_use', content: SECRET, metadata: { toolName: 'Bash', toolInput: { command: SECRET, description: '渲染 390px 截图' } } } };
+        await gate;
+        yield { parsed: { type: 'tool_result', content: 'done' } };
+        yield { parsed: { type: 'text', content: 'final answer' }, raw: {} };
+        yield { parsed: { type: 'result', content: '✅ Complete', subtype: 'success' }, raw: {} };
+      })(),
+    });
+    try {
+      await agent.processMessage({ chatId: 'hb-chat', payload: '长任务', messageId: 't120-4' });
+      await vi.advanceTimersByTimeAsync(2 * HEARTBEAT_TIMER_SILENCE_MS + PROGRESS_HEARTBEAT_TICK_MS);
+      const heartbeats = heartbeatsOf(cb);
+      expect(heartbeats).toHaveLength(2);
+      // 1st: the call completed in this window → its label + mix.
+      expect((heartbeats[0] ?? '').split('\n')[1]).toBe('最近在做：渲染 390px 截图（Bash×1）');
+      // 2nd: same tool still outstanding → named, with the elapsed wait.
+      expect((heartbeats[1] ?? '').split('\n')[1]).toBe('最近在做：等待「渲染 390px 截图」（Bash，已 15 分钟）');
+      expect(heartbeats.every(text => !text.includes(SECRET))).toBe(true);
+      expect(heartbeatRows(agent).map((row: any) => row.briefSource)).toEqual(['bash-desc', 'bash-desc']);
+      release();
+      await agent.turnCompleteFor('t120-4');
+      expect(sentTexts(cb).filter(text => text.includes('final answer'))).toHaveLength(1);
+    } finally {
+      await cleanup(agent);
+    }
+  });
+
+  it.each(['p2p', 'group', 'topic'])('chatType=%s gets the same brief line (验收⑦)', async (chatType) => {
+    vi.useFakeTimers();
+    const { agent, cb } = makeAgent();
+    (agent as any).createQueryStream.mockReturnValue({ handle: { close: vi.fn(), cancel: vi.fn() }, iterator: scenario() });
+    const messageId = `t120-5-${chatType}`;
+    try {
+      await agent.processMessage({ chatId: 'hb-chat', payload: '长任务', messageId, chatType } as any);
+      await agent.turnCompleteFor(messageId)?.catch(() => { /* iterator ends without a result */ });
+      const heartbeats = heartbeatsOf(cb);
+      expect(heartbeats).toHaveLength(1);
+      expect((heartbeats[0] ?? '').split('\n')[1]).toBe('最近在做：修复 390px 表格溢出 → 校验调色板对比度（TodoWrite×1、Bash×1）');
+      expect(heartbeats[0]).not.toContain(SECRET);
+    } finally {
+      await cleanup(agent);
+    }
+  });
+});
+
+describe('user-visible delivery names its task (#5788 ②)', () => {
+  it('enters the delivering run as delivery task scope around the send and leaves it afterwards', async () => {
+    const callbacks = createMockCallbacks();
+    const seenInSend: Array<string | undefined> = [];
+    callbacks.sendMessage.mockImplementation(() => { seenInSend.push(currentDeliveryTaskId()); return Promise.resolve(); });
+    const agent = new ChatAgent({ chatId: 'task-scope', callbacks, apiKey: 'key', model: 'model' });
+    try {
+      (agent as any).activeLifecycleContext = { traceId: 'task-scope:m-1', runId: 'run-42', sourceMessageId: 'm-1' };
+      expect(await (agent as any).deliverUserVisible('task-scope', 'final reply')).toBe(true);
+      expect(seenInSend).toEqual(['run-42']);
+      // Scope is the send's async chain only — the next tick sees no task.
+      await new Promise(resolve => setImmediate(resolve));
+      expect(currentDeliveryTaskId()).toBeUndefined();
+      // A send outside any run context still carries a (generated) task id, never undefined.
+      (agent as any).activeLifecycleContext = undefined;
+      expect(await (agent as any).deliverUserVisible('task-scope', 'orphan reply')).toBe(true);
+      expect(seenInSend[1]).toMatch(/^[0-9a-f-]{36}$/);
+    } finally {
+      agent.reset();
+      ChatAgent.prototype.dispose.call(agent);
     }
   });
 });

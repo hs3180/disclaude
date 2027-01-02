@@ -18,8 +18,15 @@ Elasticsearch or other storage backend.
 | `LOG_MIRROR_STDOUT=true` | Mirror file output to stdout/stderr. |
 | `LOG_ROTATE` / `logging.rotate` | Enable application-managed file rotation. |
 | `LOG_ROTATE_SIZE` | Rotate at this size; default `50m`. |
-| `LOG_ROTATE_LIMIT` | Total active plus rotated files to keep; default `3`. |
+| `LOG_ROTATE_LIMIT` | Total active plus rotated files to keep; default `3`. Only applies to rotated files older than `LOG_ROTATE_KEEP_DAYS`. |
+| `LOG_ROTATE_KEEP_DAYS` | Time floor: rotated files younger than this many days are never removed for the count; default `2`, `0` = plain count rule (Issue #5802). |
 | `LOG_ROTATE_FREQUENCY` | Optional `daily` or `hourly` rotation. |
+
+Retention runs at startup and after every rotation, so the previous calendar
+day's log survives until the next review even when the log rolls fast. Under
+heavy volume the disk bound is therefore `max(LOG_ROTATE_LIMIT × LOG_ROTATE_SIZE,
+LOG_ROTATE_KEEP_DAYS × daily volume)`; lower `LOG_ROTATE_KEEP_DAYS` if disk matters
+more than that window.
 
 The Docker Compose service enables application rotation and stdout mirroring by
 default. Its application log volume and Docker's stdout log driver are separate

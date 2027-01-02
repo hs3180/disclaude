@@ -88,6 +88,7 @@ export type {
   ChannelFactory,
   ChannelCapabilities,
   ChannelDescriptor,
+  ChannelPendingDelivery,
   // Issue #3529: Typed command data
   CommandDataMap,
   CommandData,
