@@ -27,6 +27,7 @@ import {
   isLevelEnabled,
   flushLogger,
   closeLogger,
+  applyRotationRetention,
 } from './logger.js';
 
 describe('logger', () => {
@@ -493,7 +494,7 @@ describe('logger', () => {
     // for the duration of the test lifts it (same technique as the existing
     // file-destination tests above).
 
-    const ROTATE_ENV = ['LOG_ROTATE_SIZE', 'LOG_ROTATE_LIMIT', 'LOG_ROTATE_FREQUENCY'] as const;
+    const ROTATE_ENV = ['LOG_ROTATE_SIZE', 'LOG_ROTATE_LIMIT', 'LOG_ROTATE_FREQUENCY', 'LOG_ROTATE_KEEP_DAYS'] as const;
 
     /**
      * Match one filebeat-style pattern against a bare filename.
@@ -520,7 +521,8 @@ describe('logger', () => {
 
     async function withRotation(
       dir: string,
-      body: (logger: ReturnType<typeof getRootLogger>) => Promise<void>
+      body: (logger: ReturnType<typeof getRootLogger>) => Promise<void>,
+      env: Record<string, string> = {}
     ): Promise<void> {
       const saved: Record<string, string | undefined> = { NODE_ENV: process.env.NODE_ENV };
       for (const k of ROTATE_ENV) {
@@ -528,6 +530,10 @@ describe('logger', () => {
       }
       process.env.NODE_ENV = 'production';
       process.env.LOG_ROTATE_SIZE = '1k'; // roll quickly instead of at 50m
+      // Layout tests below encode the plain count rule; the retention tests
+      // (#5802) opt back into the time floor explicitly.
+      process.env.LOG_ROTATE_KEEP_DAYS = '0';
+      Object.assign(process.env, env);
       try {
         resetLogger();
         const logger = await initLogger({ fileLogging: true, logDir: dir, rotate: true });
@@ -647,6 +653,212 @@ describe('logger', () => {
         );
       });
     });
+
+    it('retention (#5802): startup trims stale files from earlier runs and the time floor holds across rolls', async () => {
+      const dir = fs.mkdtempSync('/tmp/test-rotate-retention-live-');
+      const HOUR = 60 * 60 * 1000;
+      const DAY = 24 * HOUR;
+      const numbered = (): string[] =>
+        fs
+          .readdirSync(dir)
+          .filter((f) => /^disclaude-combined\.\d+\.log$/.test(f))
+          .sort((a, b) => Number(a.match(/\d+/)![0]) - Number(b.match(/\d+/)![0]));
+      // Left behind by an earlier run: .1–.5 a week old (over the limit →
+      // trimmed at startup), .6–.7 an hour old (protected by the floor).
+      // pino-roll's own limit ignores files from earlier runs entirely.
+      const seeded = (n: number, ageMs: number): void => {
+        const file = path.join(dir, `disclaude-combined.${n}.log`);
+        fs.writeFileSync(file, `probe ${n}\n`);
+        const at = new Date(Date.now() - ageMs);
+        fs.utimesSync(file, at, at);
+      };
+      for (let n = 1; n <= 5; n++) {
+        seeded(n, 7 * DAY);
+      }
+      seeded(6, HOUR);
+      seeded(7, HOUR);
+
+      await withRotation(
+        dir,
+        async (logger) => {
+          // Startup, before any write: the week-old files are gone, the
+          // hour-old ones survive the count.
+          const atStartup = numbered();
+          expect(atStartup).toEqual(expect.arrayContaining(['disclaude-combined.6.log', 'disclaude-combined.7.log']));
+          expect(atStartup.some((n) => /^disclaude-combined\.[1-5]\.log$/.test(n))).toBe(false);
+
+          await writeUntilRolled(logger);
+
+          // The recent files from the earlier run are still there even though
+          // the rolled count is far beyond LOG_ROTATE_LIMIT=3 …
+          expect(numbered()).toEqual(
+            expect.arrayContaining(['disclaude-combined.6.log', 'disclaude-combined.7.log'])
+          );
+          // … and the retention hook ran after rolling without losing the live file.
+          expect(fs.statSync(path.join(dir, 'current.log')).isFile()).toBe(true);
+        },
+        { LOG_ROTATE_KEEP_DAYS: '2', LOG_ROTATE_LIMIT: '3' }
+      );
+    });
+  });
+
+  describe('rotation retention (#5802)', () => {
+    // #5802: pino-roll's count-only cleanup dropped a 50MB file every ~1.8h
+    // under a chatty provider, so the previous day's service log was gone
+    // before the operator could audit it. applyRotationRetention() adds a time
+    // floor: files younger than keepDays are never removed for the count; older
+    // ones are trimmed oldest-first down to the limit. Real fs, no mocks; the
+    // clock is injected so "a day ago" is a utimes call, not a sleep.
+
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const HOUR_MS = 60 * 60 * 1000;
+    const NOW = Date.parse('2027-01-01T12:00:00Z');
+
+    function makeDir(): string {
+      return fs.mkdtempSync('/tmp/test-rotate-retention-');
+    }
+
+    /** Create disclaude-combined.<n>.log with an mtime `ageMs` before NOW. */
+    function touch(dir: string, n: number, ageMs: number): string {
+      const file = path.join(dir, `disclaude-combined.${n}.log`);
+      fs.writeFileSync(file, `probe ${n}\n`);
+      const at = new Date(NOW - ageMs);
+      fs.utimesSync(file, at, at);
+      return file;
+    }
+
+    function numbered(dir: string): string[] {
+      return fs
+        .readdirSync(dir)
+        .filter((f) => /^disclaude-combined\.\d+\.log$/.test(f))
+        .sort((a, b) => Number(a.match(/\d+/)![0]) - Number(b.match(/\d+/)![0]));
+    }
+
+    it('keeps rotated files younger than keepDays even beyond the count limit (time floor)', () => {
+      const dir = makeDir();
+      for (const n of [1, 2, 3, 4, 5]) {
+        touch(dir, n, 3 * HOUR_MS);
+      }
+
+      const removed = applyRotationRetention(dir, { keepDays: 2, limit: 2, now: NOW, activeFile: null });
+
+      expect(removed).toEqual([]);
+      expect(numbered(dir)).toHaveLength(5);
+    });
+
+    it('removes the oldest rotated files beyond the limit once they are older than keepDays', () => {
+      const dir = makeDir();
+      for (const n of [1, 2, 3, 4, 5]) {
+        touch(dir, n, 3 * DAY_MS);
+      }
+
+      const removed = applyRotationRetention(dir, { keepDays: 2, limit: 2, now: NOW, activeFile: null });
+
+      expect(removed).toEqual([
+        'disclaude-combined.1.log',
+        'disclaude-combined.2.log',
+        'disclaude-combined.3.log',
+      ]);
+      expect(numbered(dir)).toEqual(['disclaude-combined.4.log', 'disclaude-combined.5.log']);
+    });
+
+    it('trims old files in a mixed directory but never the recent day', () => {
+      const dir = makeDir();
+      touch(dir, 1, 3 * DAY_MS);
+      touch(dir, 2, 3 * DAY_MS);
+      touch(dir, 3, HOUR_MS);
+      touch(dir, 4, HOUR_MS);
+
+      const removed = applyRotationRetention(dir, { keepDays: 2, limit: 2, now: NOW, activeFile: null });
+
+      // 4 rotated > limit 2: both old files go, the two young ones stay even
+      // though the count is still over the limit.
+      expect(removed).toEqual(['disclaude-combined.1.log', 'disclaude-combined.2.log']);
+      expect(numbered(dir)).toEqual(['disclaude-combined.3.log', 'disclaude-combined.4.log']);
+    });
+
+    it('treats a file aged exactly keepDays as old and a younger one as protected', () => {
+      const dir = makeDir();
+      touch(dir, 1, 2 * DAY_MS + 1000);
+      touch(dir, 2, 2 * DAY_MS - 1000);
+      touch(dir, 3, 2 * DAY_MS - 1000);
+
+      const removed = applyRotationRetention(dir, { keepDays: 2, limit: 1, now: NOW, activeFile: null });
+
+      expect(removed).toEqual(['disclaude-combined.1.log']);
+      expect(numbered(dir)).toEqual(['disclaude-combined.2.log', 'disclaude-combined.3.log']);
+    });
+
+    it('keepDays=0 is the plain count rule (the pre-#5802 pino-roll behaviour)', () => {
+      const dir = makeDir();
+      for (const n of [1, 2, 3, 4, 5]) {
+        touch(dir, n, 0);
+      }
+
+      const removed = applyRotationRetention(dir, { keepDays: 0, limit: 2, now: NOW, activeFile: null });
+
+      expect(removed).toEqual([
+        'disclaude-combined.1.log',
+        'disclaude-combined.2.log',
+        'disclaude-combined.3.log',
+      ]);
+      expect(numbered(dir)).toEqual(['disclaude-combined.4.log', 'disclaude-combined.5.log']);
+    });
+
+    it('never touches the live file, the symlink, the bare path or launchd logs', () => {
+      const dir = makeDir();
+      for (const n of [1, 2, 3]) {
+        touch(dir, n, 5 * DAY_MS);
+      }
+      fs.symlinkSync('disclaude-combined.3.log', path.join(dir, 'current.log'));
+      const untouchable = [
+        'disclaude-combined.log',
+        'launchd-stdout.log',
+        'launchd-stderr.log',
+        'disclaude-combined.4.log.bak',
+        'disclaude-combined.abc.log',
+      ];
+      for (const name of untouchable) {
+        touch(dir, 0, 0);
+        fs.renameSync(path.join(dir, 'disclaude-combined.0.log'), path.join(dir, name));
+      }
+
+      // activeFile undefined → the highest-numbered file (.3) counts as live,
+      // so limit 0 still leaves it on disk while both stale files go.
+      const removed = applyRotationRetention(dir, { keepDays: 2, limit: 0, now: NOW });
+
+      expect(removed).toEqual(['disclaude-combined.1.log', 'disclaude-combined.2.log']);
+      expect(numbered(dir)).toEqual(['disclaude-combined.3.log']);
+      expect(fs.lstatSync(path.join(dir, 'current.log')).isSymbolicLink()).toBe(true);
+      for (const name of untouchable) {
+        expect(fs.existsSync(path.join(dir, name))).toBe(true);
+      }
+    });
+
+    it('an explicit activeFile is kept even when it is the oldest', () => {
+      const dir = makeDir();
+      touch(dir, 1, 9 * DAY_MS);
+      touch(dir, 2, 9 * DAY_MS);
+
+      const removed = applyRotationRetention(dir, {
+        keepDays: 2,
+        limit: 0,
+        now: NOW,
+        activeFile: 'disclaude-combined.1.log',
+      });
+
+      expect(removed).toEqual(['disclaude-combined.2.log']);
+      expect(numbered(dir)).toEqual(['disclaude-combined.1.log']);
+    });
+
+    it('returns [] for an empty directory and throws for a missing one', () => {
+      const dir = makeDir();
+      expect(applyRotationRetention(dir, { keepDays: 2, limit: 2, now: NOW, activeFile: null })).toEqual([]);
+      expect(() =>
+        applyRotationRetention(path.join(dir, 'missing'), { keepDays: 2, limit: 2, now: NOW, activeFile: null })
+      ).toThrow();
+    });
+
   });
 
   describe('closeLogger', () => {

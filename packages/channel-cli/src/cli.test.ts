@@ -82,6 +82,129 @@ describe('@disclaude/channel-cli', () => {
       expect(result.diagnostic).toBeUndefined();
     } finally {fetchMock.mockRestore();}
   });
+  // Issue #5782: `send_text` must separate "proven not sent" (safe to retry)
+  // from "sent but no verifiable receipt" (verify before retrying) through a
+  // machine-readable `deliveryStatus`, without changing ok / exit code /
+  // error / diagnostic contracts — and never resend on its own.
+  const DELIVERY_CHAT = 'oc_0123456789012345678901234567890123';
+  /** Answers /api/ping with a live service and /api/send-message with `respond`. */
+  function mockDelivery(respond: () => Response | Promise<Response>): { sendRequests: () => number; fetchMock: ReturnType<typeof vi.spyOn> } {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    let sendRequests = 0;
+    fetchMock.mockImplementation(url => {
+      if (String(url).endsWith('/api/send-message')) {
+        sendRequests += 1;
+        return Promise.resolve().then(respond);
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true, pong: true })));
+    });
+    return { sendRequests: () => sendRequests, fetchMock };
+  }
+  async function runSend(): Promise<{ code: number; writes: string[]; result: Record<string, unknown> }> {
+    const { code, writes } = await capture(['send_text', '--chat', DELIVERY_CHAT, '--text', 'probe', '--base-url', 'http://127.0.0.1:19200']);
+    return { code, writes, result: JSON.parse(writes[0]) as Record<string, unknown> };
+  }
+
+  it.each([
+    ['with a message id', JSON.stringify({ ok: true, success: true, messageId: 'om_1' })],
+    ['without a message id', JSON.stringify({ ok: true, success: true })],
+  ])('reports an accepted send as sent (%s)', async (_shape, body) => {
+    const { sendRequests, fetchMock } = mockDelivery(() => new Response(body));
+    try {
+      const { code, writes, result } = await runSend();
+
+      expect(code).toBe(0);
+      expect(writes).toHaveLength(1);
+      expect(result).toMatchObject({ ok: true, command: 'send_text', deliveryStatus: 'sent' });
+      expect(result.diagnostic).toBeUndefined();
+      expect(sendRequests()).toBe(1);
+    } finally {fetchMock.mockRestore();}
+  });
+
+  it('reports a route failure as not_sent and keeps its diagnostic id', async () => {
+    const { sendRequests, fetchMock } = mockDelivery(() => new Response(JSON.stringify({
+      ok: false, message: 'No registered channel owns this chat', diagnosticId: 'diag-route',
+    }), { status: 500 }));
+    try {
+      const { code, writes, result } = await runSend();
+
+      expect(code).toBe(1);
+      expect(writes).toHaveLength(1);
+      expect(result).toMatchObject({ ok: false, command: 'send_text', deliveryStatus: 'not_sent', diagnostic: { diagnosticId: 'diag-route' } });
+      expect(sendRequests()).toBe(1);
+    } finally {fetchMock.mockRestore();}
+  });
+
+  it('reports an explicit platform rejection as not_sent with its structured diagnostics', async () => {
+    const { sendRequests, fetchMock } = mockDelivery(() => wechatFailure({
+      channel: 'wechat', errorKind: 'delivery-rejected', endpoint: '/ilink/bot/sendmessage', httpStatus: 200, ret: -2, errmsg: 'the server rejected delivery',
+    }));
+    try {
+      const { code, writes, result } = await runSend();
+
+      expect(code).toBe(1);
+      expect(writes).toHaveLength(1);
+      expect(result).toMatchObject({ ok: false, command: 'send_text', deliveryStatus: 'not_sent' });
+      expect(result.diagnostic).toMatchObject({ diagnostics: { errorKind: 'delivery-rejected' } });
+      expect(sendRequests()).toBe(1);
+    } finally {fetchMock.mockRestore();}
+  });
+
+  it('reports an accepted send whose receipt is unparseable as unknown and does not resend', async () => {
+    const { sendRequests, fetchMock } = mockDelivery(() => new Response('not-json', { status: 200, headers: { 'content-type': 'application/json' } }));
+    try {
+      const { code, writes, result } = await runSend();
+
+      expect(code).toBe(1);
+      expect(writes).toHaveLength(1);
+      expect(result).toMatchObject({
+        ok: false,
+        command: 'send_text',
+        deliveryStatus: 'unknown',
+        error: 'CHANNEL_API_REQUEST_FAILED: REST sendMessage (invalid JSON response, status 200)',
+      });
+      expect(String(result.hint)).toMatch(/Delivery status unknown/);
+      expect(String(result.hint)).toMatch(/before retrying/);
+      expect(result.diagnostic).toBeUndefined();
+      // No request body or real identifiers in the diagnostics.
+      expect(writes[0]).not.toContain('probe');
+      expect(writes[0]).not.toContain(DELIVERY_CHAT);
+      expect(sendRequests()).toBe(1);
+    } finally {fetchMock.mockRestore();}
+  });
+
+  it.each([
+    ['connection reset', Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }) })],
+    ['timeout', Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' })],
+  ])('reports a %s after the request was sent as unknown and does not resend', async (_kind, failure) => {
+    const { sendRequests, fetchMock } = mockDelivery(() => Promise.reject(failure));
+    try {
+      const { code, writes, result } = await runSend();
+
+      expect(code).toBe(1);
+      expect(writes).toHaveLength(1);
+      expect(result).toMatchObject({ ok: false, command: 'send_text', deliveryStatus: 'unknown' });
+      expect(String(result.error)).toMatch(/^CHANNEL_API_(?:NOT_AVAILABLE|TIMEOUT): REST sendMessage \(/);
+      expect(String(result.hint)).toMatch(/Delivery status unknown/);
+      expect(sendRequests()).toBe(1);
+    } finally {fetchMock.mockRestore();}
+  });
+
+  it('reports a refused connection as not_sent', async () => {
+    const urls: string[] = [];
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(url => {
+      urls.push(String(url));
+      return Promise.reject(Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) }));
+    });
+    try {
+      const { code, writes, result } = await runSend();
+
+      expect(code).toBe(1);
+      expect(writes).toHaveLength(1);
+      expect(result).toMatchObject({ ok: false, deliveryStatus: 'not_sent', error: 'REST API service unavailable. Please ensure disclaude service is running.' });
+      expect(urls.some(url => url.endsWith('/api/send-message'))).toBe(false);
+    } finally {fetchMock.mockRestore();}
+  });
 
   // Issue #5772: a finished delivery that ends on a decision between mutually
   // exclusive next steps ships as ONE candidate card — one button per option,
@@ -270,7 +393,7 @@ describe('@disclaude/channel-cli', () => {
       expect(JSON.parse(writes[0]).error).toContain('--action-prompts');
     });
 
-    it.each(['send_text', 'send_file', 'send_card', 'push', 'push_to_agent', 'send_interactive', 'request_private_input'])('short-circuits %s help before chat, unknown-flag and runtime validation', async command => {
+    it.each(['send_text', 'send_file', 'send_card', 'push', 'push_to_agent', 'send_interactive', 'request_private_input', 'task_question_ask'])('short-circuits %s help before chat, unknown-flag and runtime validation', async command => {
       const fetch = vi.spyOn(globalThis, 'fetch');
       try {
         const { code, writes } = await capture([command, '--unknown', '--help']);
@@ -394,6 +517,7 @@ describe('local channel input preview', () => {
   it.each([
     ['send_text', '--text', 'owned text'], ['push', '--message', 'owned instruction'],
     ['request_private_input', '--actor', 'ou_owned', '--source', 'om_owned', '--workflow', '{"command":"owned","title":"Owned","description":"Owned metadata"}'],
+    ['task_question_ask', '--actor', 'ou_owned', '--source', 'om_owned', '--project-root', '/tmp/owned', '--question', 'owned question'],
   ])('does not execute a dry-run %s', async (...flags) => {
     const fetch = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected fixture network'));
     try {

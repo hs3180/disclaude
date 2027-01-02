@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -51,5 +51,34 @@ describe('browser skill launcher', () => {
     expect(result.stderr).toContain('"available":false');
     expect(result.stderr).toMatch(/[Rr]ecovery:.+disclaude browser status --json/);
     expect(result.stderr).toMatch(/launcher is missing/);
+  });
+  it('re-publishes a removed launcher through the live-owner status check and proceeds with stdin intact (#5805)', () => {
+    const { root, socket, upstream, run } = fixture();
+    const launcher = join(root, 'bin', 'browser-use');
+    const fake = join(root, 'fake-bin');
+    mkdirSync(fake);
+    // `disclaude browser status` verified the live owner and re-published the
+    // shim. It must never see the script's stdin: `cat` would consume it.
+    writeFileSync(`${launcher}.saved`, readFileSync(launcher), { mode: 0o700 });
+    writeFileSync(join(fake, 'disclaude'), `#!/bin/sh\ncat >/dev/null\ncp '${launcher}.saved' '${launcher}' && chmod 700 '${launcher}'\necho '{"available":true,"state":"idle","lastError":null,"remedy":null,"notes":["coordinated browser launcher is missing at ${launcher}; re-published in place"]}'\n`, { mode: 0o700 });
+    rmSync(launcher);
+    const result = run({ PATH: `${fake}:/usr/bin:/bin:${upstream}`, DISCLAUDE_BROWSER_RUNTIME: socket, BH_TMP_DIR: '/dev/null' });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('managed:python-input:/dev/null');
+    expect(result.stderr).toContain('Browser launcher re-published at');
+  });
+  it('reports one consistent diagnosis when the status check cannot re-publish the launcher (#5805)', () => {
+    const { root, upstream, run } = fixture();
+    const fake = join(root, 'fake-bin');
+    mkdirSync(fake);
+    writeFileSync(join(fake, 'disclaude'), '#!/bin/sh\ncat >/dev/null\necho \'{"available":false,"state":"unavailable","lastError":"coordinated browser launcher is missing at /tmp/dcb-x/bin/browser-use: re-publishing it failed (EACCES)","remedy":"Restart the Disclaude service to re-publish the launcher"}\'\n', { mode: 0o700 });
+    rmSync(join(root, 'bin', 'browser-use'));
+    const result = run({ PATH: `${fake}:/usr/bin:/bin:${upstream}`, DISCLAUDE_BROWSER_RUNTIME: join(root, 'runtime.json') });
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toBe('');
+    expect(result.stderr).toMatch(/launcher is missing and was not re-published/);
+    expect(result.stderr).toContain('"available":false');
+    expect(result.stderr).not.toContain('"available":true');
+    expect(result.stderr).toMatch(/Recovery: restart the Disclaude service to re-publish the launcher; disclaude browser status --json/);
   });
 });

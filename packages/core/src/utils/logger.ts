@@ -11,7 +11,9 @@
  * Issue #3416: Application-level log rotation was removed in favor of system
  * tools. Restored opt-in in #4777 because Docker containers have no system
  * logrotate and the single file grew unbounded (49GB): LOG_ROTATE /
- * `logging.rotate` turns on pino-roll size/count rotation. LOG_TO_FILE=tee or
+ * `logging.rotate` turns on pino-roll size rotation. Retention is age-aware
+ * (#5802): a file younger than LOG_ROTATE_KEEP_DAYS is never dropped for the
+ * LOG_ROTATE_LIMIT count. LOG_TO_FILE=tee or
  * LOG_MIRROR_STDOUT=true mirrors the file log to stdout for `docker logs`
  * collection (#4786).
  *
@@ -187,13 +189,120 @@ function resolveRotate(configRotate?: boolean): boolean {
 }
 
 /**
+ * Default time floor for rotated-file retention, in days (Issue #5802). Two
+ * days: a file rotated any time during the previous calendar day is still
+ * there the whole next day, i.e. until the operator's next review.
+ */
+const DEFAULT_ROTATE_KEEP_DAYS = 2;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Rotated files written by pino-roll for `disclaude-combined.log`: the sequence
+ * number goes *before* the extension (verified against pino-roll 4.0.0). The
+ * bare path, `current.log` symlink and launchd-*.log never match.
+ */
+const ROTATED_LOG_FILE = /^disclaude-combined\.(\d+)\.log$/;
+
+/**
+ * Resolve the retention time floor (Issue #5802).
+ *
+ * Precedence: LOG_ROTATE_KEEP_DAYS env > default 2. A rotated file younger
+ * than this many days is never removed by the count limit, so the previous
+ * calendar day survives until the next review no matter how fast the log
+ * rolls. `0` (or a negative value) disables the floor — pure count-based
+ * retention, the pre-#5802 behavior. Unparsable values fall back to the default.
+ */
+function resolveRotateKeepDays(): number {
+  const env = process.env.LOG_ROTATE_KEEP_DAYS;
+  if (env === undefined || env.trim() === '') {
+    return DEFAULT_ROTATE_KEEP_DAYS;
+  }
+  const days = Number(env);
+  if (!Number.isFinite(days)) {
+    return DEFAULT_ROTATE_KEEP_DAYS;
+  }
+  return Math.max(0, days);
+}
+
+/**
+ * Apply the rotation retention policy to already-rotated files (Issue #5802).
+ *
+ * pino-roll only knows a file count and drops the oldest file as soon as the
+ * count is exceeded, regardless of age: a chatty provider rolled a 50MB file
+ * every ~1.8h and the previous day's service log was gone before anyone could
+ * audit it. This is the age-aware replacement, run at startup (for files left
+ * by earlier runs — pino-roll's own limit ignores those) and after every roll:
+ *
+ * - a rotated file younger than `keepDays` (by mtime) is always kept;
+ * - among the older ones, the lowest-numbered (= oldest) files are removed only
+ *   while the rotated count still exceeds `limit`.
+ *
+ * `limit` counts rotated files only; the caller passes LOG_ROTATE_LIMIT minus
+ * the active file. With keepDays=0 this is exactly pino-roll's count rule.
+ * `activeFile` is the live file (never touched); pass null at startup when no
+ * file is live yet — undefined means "the highest-numbered file is live".
+ *
+ * Synchronous on purpose: it touches a handful of entries once per roll (every
+ * 50MB by default), and pino-roll's own cleanup being async is what let a
+ * just-rolled file outlive closeLogger() in the layout tests. A readdir error
+ * propagates so the caller can warn; a single bad entry is skipped rather than
+ * taking the destination down.
+ *
+ * @returns names of the files removed, oldest first.
+ */
+export function applyRotationRetention(
+  logDir: string,
+  opts: { keepDays: number; limit: number; now?: number; activeFile?: string | null }
+): string[] {
+  const now = opts.now ?? Date.now();
+  const cutoff = now - Math.max(opts.keepDays, 0) * DAY_MS;
+  const rotated: { name: string; number: number; mtimeMs: number }[] = [];
+  for (const name of fs.readdirSync(logDir)) {
+    const match = ROTATED_LOG_FILE.exec(name);
+    if (!match || name === opts.activeFile) {
+      continue;
+    }
+    try {
+      const { mtimeMs } = fs.statSync(path.join(logDir, name));
+      rotated.push({ name, number: Number(match[1]), mtimeMs });
+    } catch {
+      // Vanished or unreadable between readdir and stat: leave it alone.
+    }
+  }
+  rotated.sort((a, b) => a.number - b.number);
+  if (opts.activeFile === undefined) {
+    rotated.pop(); // the highest-numbered file is the live one
+  }
+  let excess = rotated.length - Math.max(opts.limit, 0);
+  const removed: string[] = [];
+  for (const file of rotated) {
+    if (excess <= 0) {
+      break;
+    }
+    if (file.mtimeMs > cutoff) {
+      continue; // time floor: the recent day is never dropped for the count
+    }
+    try {
+      fs.unlinkSync(path.join(logDir, file.name));
+      removed.push(file.name);
+      excess--;
+    } catch {
+      // Removed by someone else first — nothing left to do.
+    }
+  }
+  return removed;
+}
+
+/**
  * Build the file log destination.
  *
  * When rotation is enabled (LOG_ROTATE / logging.rotate), delegates to
- * pino-roll's rotating SonicBoom so the file is rolled by size (default 50m)
- * and old files removed (default keep 3 total). Otherwise falls back to a
- * synchronous `pino.destination()` (the pre-#3416 reliable path for short-lived
- * processes).
+ * pino-roll's rotating SonicBoom so the file is rolled by size (default 50m),
+ * with retention applied by applyRotationRetention() (#5802): keep 3 total
+ * files, but never drop a file younger than LOG_ROTATE_KEEP_DAYS (default 2)
+ * for the count. Otherwise falls back to a synchronous `pino.destination()`
+ * (the pre-#3416 reliable path for short-lived processes).
  *
  * Issue #4777: previously this path wrote a single ever-growing
  * disculaude-combined.log (observed 49GB in Docker) with no cleanup — the
@@ -214,6 +323,7 @@ async function buildFileDestination(
     const size = process.env.LOG_ROTATE_SIZE ?? '50m';
     const keepTotal = parseInt(process.env.LOG_ROTATE_LIMIT ?? '3', 10);
     const keepCount = Number.isFinite(keepTotal) && keepTotal > 1 ? keepTotal - 1 : 2;
+    const keepDays = resolveRotateKeepDays();
     const frequency = process.env.LOG_ROTATE_FREQUENCY;
     const rollOpts: {
       file: string;
@@ -226,7 +336,12 @@ async function buildFileDestination(
     } = {
       file: logFile,
       size,
-      limit: { count: keepCount }, // keep N-1 rotated files in addition to the current one
+      // pino-roll's own cleanup is parked: it only counts files and would drop
+      // the youngest file as readily as the oldest once the count is exceeded.
+      // Retention is age-aware and lives in applyRotationRetention() (#5802),
+      // hooked on the 'cleanup-complete' event pino-roll emits after each roll
+      // (which it only does while a limit is set).
+      limit: { count: Number.MAX_SAFE_INTEGER },
       mkdir: true,
       // pino-roll never writes the bare `file` path. It splits the trailing
       // extension off and inserts the sequence number before it, producing
@@ -241,6 +356,14 @@ async function buildFileDestination(
     if (frequency) {
       rollOpts.frequency = frequency;
     }
+    // Files left by earlier runs are invisible to pino-roll's bookkeeping, so
+    // sweep them before the next sequence number is picked. Best effort: a
+    // failing sweep must not take the destination down.
+    try {
+      applyRotationRetention(logsPath, { keepDays, limit: keepCount, activeFile: null });
+    } catch (sweepError) {
+      console.warn('Log rotation retention sweep failed at startup:', sweepError);
+    }
     // pino-roll's default export is an async builder resolving to a rotating
     // SonicBoom. initLogger() awaits it, so the long-running service stays safe.
     //
@@ -251,17 +374,29 @@ async function buildFileDestination(
     // a convenience for fixed-path consumers, not a prerequisite for logging —
     // degrade to an unlinked rotation rather than falling all the way back to
     // stdout.
-    let dest: unknown;
+    let dest: (NodeJS.WritableStream & { file?: string }) | null = null;
     try {
-      dest = await pinoRoll(rollOpts);
+      dest = (await pinoRoll(rollOpts)) as NodeJS.WritableStream & { file?: string };
     } catch (symlinkError) {
       console.warn(
         'Log rotation symlink failed, retrying without it (filebeat still globs the numbered files):',
         symlinkError
       );
-      dest = await pinoRoll({ ...rollOpts, symlink: false });
+      dest = (await pinoRoll({ ...rollOpts, symlink: false })) as NodeJS.WritableStream & {
+        file?: string;
+      };
     }
-    return dest as NodeJS.WritableStream;
+    // Re-apply retention after every roll (pino-roll emits this once its own
+    // no-op cleanup finished). The live file is whichever one it just reopened.
+    dest.on('cleanup-complete', () => {
+      const activeFile = typeof dest.file === 'string' ? path.basename(dest.file) : undefined;
+      try {
+        applyRotationRetention(logsPath, { keepDays, limit: keepCount, activeFile });
+      } catch (sweepError) {
+        console.warn('Log rotation retention sweep failed:', sweepError);
+      }
+    });
+    return dest;
   }
 
   // sync:true — see setupSyncFilePassthrough() for why async open is unsafe

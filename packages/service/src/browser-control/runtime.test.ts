@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { accessSync, closeSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
@@ -477,5 +477,155 @@ describe('browser runtime diagnosis (#5601)', () => {
         if (value === undefined) { delete process.env[key]; } else { process.env[key] = value; }
       }
     }
+  });
+});
+
+describe('launcher re-publish while the owner is live (#5805)', () => {
+  it('diagnoses a removed launcher, re-publishes it in place and reports idle', async () => {
+    const f = await fixture();
+    const launcher = join(dirname(f.path), 'bin', 'browser-use');
+    rmSync(launcher);
+    const diagnosis = diagnoseBrowserRuntime(f.env);
+    expect(diagnosis.available).toBe(true);
+    expect(diagnosis.state).toBe('idle');
+    expect(diagnosis.lastError).toBeNull();
+    expect(diagnosis.remedy).toBeNull();
+    expect(diagnosis.notes).toEqual([expect.stringMatching(/launcher is missing at .+bin\/browser-use; re-published in place$/)]);
+    expect(readFileSync(launcher, 'utf8')).toContain('disclaude-browser-launcher');
+    expect(statSync(launcher).mode & 0o777).toBe(0o700);
+    expect((await f.run({ stdout: 'healed' }).result).stdout).toBe('healed');
+    // Healthy again: the next diagnosis carries no note.
+    expect(diagnoseBrowserRuntime(f.env).notes).toBeUndefined();
+  });
+
+  it('reflects a launcher it cannot re-publish as unavailable, then heals once it can', async () => {
+    const f = await fixture();
+    const launcher = join(dirname(f.path), 'bin', 'browser-use');
+    rmSync(launcher);
+    mkdirSync(launcher); // rename over a directory cannot replace it
+    const blocked = diagnoseBrowserRuntime(f.env);
+    expect(blocked.available).toBe(false);
+    expect(blocked.state).toBe('unavailable');
+    expect(blocked.lastError).toMatch(/re-publishing it failed/);
+    expect(blocked.remedy).toMatch(/Restart the Disclaude service/);
+    expect(f.service.unavailable).toBe(true); // /api/status.browserIc follows
+    rmdirSync(launcher);
+    expect(f.service.unavailable).toBe(false);
+    expect(readFileSync(launcher, 'utf8')).toContain('disclaude-browser-launcher');
+  });
+
+  it('reports a foreign or relocated launcher without overwriting it', async () => {
+    const f = await fixture();
+    const launcher = join(dirname(f.path), 'bin', 'browser-use');
+    writeFileSync(launcher, '#!/bin/sh\necho upstream\n', { mode: 0o700 });
+    const foreign = diagnoseBrowserRuntime(f.env);
+    expect(foreign.available).toBe(false);
+    expect(foreign.lastError).toMatch(/is not a Disclaude launcher/);
+    expect(foreign.remedy).toMatch(/Remove or repair .+bin\/browser-use/);
+    expect(readFileSync(launcher, 'utf8')).toBe('#!/bin/sh\necho upstream\n');
+    expect(f.service.unavailable).toBe(true);
+    writeFileSync(launcher, `#!/bin/sh\n# disclaude-browser-launcher\nexec '${process.execPath}' '/elsewhere/client.mjs' "$@"\n`, { mode: 0o700 });
+    const relocated = diagnoseBrowserRuntime(f.env);
+    expect(relocated.available).toBe(false);
+    expect(relocated.lastError).toMatch(/targets another Disclaude installation/);
+    expect(readFileSync(launcher, 'utf8')).toContain('/elsewhere/client.mjs');
+  });
+});
+
+describe('runtime root and command.lock drift (#5805 requests 3+5)', () => {
+  it('re-publishes a launcher its live owner lost on the first status read; only an unre-publishable one is unavailable', async () => {
+    const f = await fixture();
+    const launcher = join(dirname(f.path), 'bin', 'browser-use');
+    // Manifest valid, launcher gone: the owner heals it in place.
+    rmSync(launcher);
+    expect(browserStatus(f.path).state).toBe('idle');
+    expect(f.service.unavailable).toBe(false);
+    expect(readFileSync(launcher, 'utf8')).toContain('disclaude-browser-launcher');
+    expect(statSync(launcher).mode & 0o777).toBe(0o700);
+    expect(diagnoseBrowserRuntime(f.env).notes).toBeUndefined();
+    // A launcher the owner cannot replace keeps the runtime unavailable.
+    rmSync(launcher); mkdirSync(launcher);
+    expect(f.service.unavailable).toBe(true);
+    expect(diagnoseBrowserRuntime(f.env).available).toBe(false);
+    rmdirSync(launcher);
+    expect(f.service.unavailable).toBe(false);
+    expect((await f.run({ stdout: 'healed' }).result).stdout).toBe('healed');
+  });
+
+  it('keeps a running invocation fenced when its command.lock object is replaced', async () => {
+    const f = await fixture();
+    const lock = join(f.data.directory, 'command.lock');
+    const pidFile = join(f.root, 'pid'), events = join(f.root, 'events');
+    const holder = f.run({ name: 'a', ms: 700, pidFile, events });
+    await vi.waitFor(() => accessSync(pidFile));
+    const recorded = JSON.parse(readFileSync(join(f.data.directory, 'interrupted.json'), 'utf8'));
+    expect(recorded.commandLockInode).toBe(statSync(lock).ino);
+    // A tmp cleaner moved the locked object away and left a fresh unlocked file
+    // at the path; the invocation still holds its kernel lock on the moved object.
+    renameSync(lock, `${lock}.moved`);
+    writeFileSync(lock, '', { mode: 0o600 });
+    expect(statSync(lock).ino).not.toBe(recorded.commandLockInode);
+    expect(browserStatus(f.path).state).toBe('busy');
+    const blocked = await f.run({ name: 'b', events }).result;
+    expect(blocked.code).not.toBe(0);
+    expect(blocked.stdout).toBe('');
+    expect(blocked.stderr).toMatch(/\(pid \d+\) still holds the browser command lock; wait for it to finish\n$/);
+    const reload = await f.run({}, ['--reload']).result;
+    expect(reload.code).not.toBe(0);
+    expect(reload.stderr).toMatch(/still holds the browser command lock; wait for it to finish and retry --reload\n$/);
+    expect(browserStatus(f.path).state).toBe('busy');
+    expect((await holder.result).code).toBe(0);
+    // The holder ended: its marker is gone and the fresh object is the lock now.
+    expect(browserStatus(f.path).state).toBe('idle');
+    expect(readFileSync(events, 'utf8')).toBe('a:start\na:end\n');
+    expect((await f.run({ name: 'c', events }).result).code).toBe(0);
+    expect(readFileSync(events, 'utf8')).toBe('a:start\na:end\nc:start\nc:end\n');
+  });
+
+  it('leaves a dead or PID-reused drifted holder as an interrupted outcome that --reload recovers', async () => {
+    const f = await fixture();
+    const lock = join(f.data.directory, 'command.lock');
+    renameSync(lock, `${lock}.moved`);
+    writeFileSync(lock, '', { mode: 0o600 });
+    const marker = join(f.data.directory, 'interrupted.json');
+    const exited = spawn(process.execPath, ['-e', 'process.exit(0)']);
+    const deadPid = exited.pid!;
+    await new Promise<void>(done => exited.once('close', () => done()));
+    // Dead holder: the #5474 boundary falls back to the PID evidence.
+    writeFileSync(marker, JSON.stringify({ pid: deadPid, startedAt: new Date().toISOString(), daemonPid: undefined, commandLockInode: 1 }));
+    expect(browserStatus(f.path).state).toBe('interrupted');
+    // PID reuse: this PID's incarnation predates the marker, so it is not the holder.
+    writeFileSync(marker, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), daemonPid: undefined, commandLockInode: 1 }));
+    const previousIncarnation = new Date(Date.now() - (process.uptime() + 60) * 1000);
+    utimesSync(marker, previousIncarnation, previousIncarnation);
+    expect(browserStatus(f.path).state).toBe('interrupted');
+    expect((await f.run({ stdout: 'must-not-run' }).result).stdout).toBe('');
+    expect((await f.run({}, ['--reload']).result).code).toBe(0);
+    expect(browserStatus(f.path).state).toBe('idle');
+    expect((await f.run({ stdout: 'recovered' }).result).stdout).toBe('recovered');
+  });
+
+  it('refuses a migration into an identity whose drifted lock still has a live holder (#5427)', async () => {
+    const f = await fixture();
+    const second = randomUUID();
+    f.setBrowserId(second);
+    const identity = createHash('sha256').update(second).digest('hex').slice(0, 24);
+    const directory = join(dirname(f.data.directory), identity);
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    roots.add(directory);
+    const marker = join(directory, 'interrupted.json');
+    // The path lock is free, but its marker's holder (this live process) holds a different object.
+    writeFileSync(marker, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), daemonPid: undefined, commandLockInode: 1 }), { mode: 0o600 });
+    await expect(refreshBrowserRuntimeConnection({ env: f.taskEnv, fetchImpl: f.fetchImpl })).rejects.toThrow(/busy/);
+    const exited = spawn(process.execPath, ['-e', 'process.exit(0)']);
+    const deadPid = exited.pid!;
+    await new Promise<void>(done => exited.once('close', () => done()));
+    // Once the holder is dead the marker is a plain interrupted outcome, not a fence.
+    writeFileSync(marker, JSON.stringify({ pid: deadPid, startedAt: new Date().toISOString(), daemonPid: undefined, commandLockInode: 1 }), { mode: 0o600 });
+    const migrated = await refreshBrowserRuntimeConnection({ env: f.taskEnv, fetchImpl: f.fetchImpl });
+    expect(migrated.directory).toBe(directory);
+    expect(browserStatus(f.path).state).toBe('interrupted');
+    expect((await f.run({}, ['--reload']).result).code).toBe(0);
+    expect(browserStatus(f.path).state).toBe('idle');
   });
 });

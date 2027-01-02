@@ -96,10 +96,13 @@ services:
       # Rotate the file log by size/count in the app so it remains bounded.
       # See docs/logging.md. Override via .env:
       #   LOG_ROTATE, LOG_ROTATE_SIZE (default 50m),
-      #   LOG_ROTATE_LIMIT (total files kept, default 3), LOG_ROTATE_FREQUENCY.
+      #   LOG_ROTATE_LIMIT (total files kept, default 3), LOG_ROTATE_FREQUENCY,
+      #   LOG_ROTATE_KEEP_DAYS (files younger than this are never dropped for
+      #   the count, default 2; 0 = plain count rule).
       - LOG_ROTATE=${LOG_ROTATE:-true}
       - LOG_ROTATE_SIZE=${LOG_ROTATE_SIZE:-50m}
       - LOG_ROTATE_LIMIT=${LOG_ROTATE_LIMIT:-3}
+      - LOG_ROTATE_KEEP_DAYS=${LOG_ROTATE_KEEP_DAYS:-2}
       # Mirror the file log to stdout so `docker logs` and the
       # json-file driver below (max-size 10m / max-file 3) can collect the app
       # log even with LOG_TO_FILE=true — otherwise docker logs only shows

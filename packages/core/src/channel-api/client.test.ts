@@ -3,7 +3,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
-import { normalizeChannelApiBaseUrl, ChannelApiClient } from './client.js';
+import { normalizeChannelApiBaseUrl, ChannelApiClient, ChannelApiDeliveryUnknownError } from './client.js';
 
 describe('ChannelApiClient', () => {
   it('normalizes an explicit HTTP address without changing its port', () => {
@@ -58,6 +58,75 @@ describe('ChannelApiClient', () => {
         authorization: 'Bearer tok',
       });
       expect(JSON.parse(calls[0].init.body as string)).toEqual({ chatId: 'oc_test', text: 'hi' });
+    });
+
+    // Issue #5782: a send whose receipt cannot be verified (unparseable body,
+    // timeout, transport interrupted after the request left) must be told
+    // apart from a proven non-delivery. The error message keeps the previous
+    // contract byte-for-byte; only the class carries the conclusion.
+    function mockTransport(respond: () => Response | Promise<Response>): { calls: () => number } {
+      let calls = 0;
+      globalThis.fetch = (() => {
+        calls += 1;
+        return Promise.resolve().then(respond);
+      }) as unknown as typeof fetch;
+      return { calls: () => calls };
+    }
+    const unparseableBody = (status: number): Response => ({
+      ok: status < 400,
+      status,
+      json: () => Promise.reject(new SyntaxError('Unexpected token o, "not-json" is not valid JSON')),
+    } as Response);
+    const transportFailure = (cause: Error): TypeError => Object.assign(new TypeError('fetch failed'), { cause });
+
+    it.each([200, 502])('flags an unparseable HTTP %s body as an unknown delivery outcome', async (status) => {
+      const { calls } = mockTransport(() => unparseableBody(status));
+      const client = new ChannelApiClient({ baseUrl: 'http://localhost:19200' });
+
+      const error = await client.requestChannel('sendMessage', { chatId: 'oc_test', text: 'hi' }).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(ChannelApiDeliveryUnknownError);
+      expect(error).toMatchObject({
+        message: `CHANNEL_API_REQUEST_FAILED: REST sendMessage (invalid JSON response, status ${status})`,
+        deliveryStatus: 'unknown',
+      });
+      expect(calls()).toBe(1);
+    });
+
+    it.each([301, 401, 404, 413])('keeps an unparseable HTTP %s rejection a plain failure (rejected before delivery)', async (status) => {
+      mockTransport(() => unparseableBody(status));
+      const client = new ChannelApiClient({ baseUrl: 'http://localhost:19200' });
+
+      const error = await client.requestChannel('sendMessage', { chatId: 'oc_test', text: 'hi' }).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(ChannelApiDeliveryUnknownError);
+      expect((error as Error).message).toBe(`CHANNEL_API_REQUEST_FAILED: REST sendMessage (invalid JSON response, status ${status})`);
+    });
+
+    it.each([
+      ['timeout', Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' }), 'CHANNEL_API_TIMEOUT'],
+      ['connection reset', transportFailure(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })), 'CHANNEL_API_NOT_AVAILABLE'],
+      ['bare fetch failure', new TypeError('fetch failed'), 'CHANNEL_API_NOT_AVAILABLE'],
+    ])('flags a transport %s as an unknown delivery outcome', async (_kind, failure, code) => {
+      const { calls } = mockTransport(() => Promise.reject(failure));
+      const client = new ChannelApiClient({ baseUrl: 'http://localhost:19200' });
+
+      const error = await client.requestChannel('sendMessage', { chatId: 'oc_test', text: 'hi' }).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(ChannelApiDeliveryUnknownError);
+      expect((error as Error).message).toBe(`${code}: REST sendMessage (${failure.message})`);
+      expect(calls()).toBe(1);
+    });
+
+    it.each(['ECONNREFUSED', 'ENOTFOUND', 'UND_ERR_CONNECT_TIMEOUT'])('keeps a %s connection failure a plain not-sent failure', async (causeCode) => {
+      mockTransport(() => Promise.reject(transportFailure(Object.assign(new Error(`connect ${causeCode}`), { code: causeCode }))));
+      const client = new ChannelApiClient({ baseUrl: 'http://localhost:19200' });
+
+      const error = await client.requestChannel('sendMessage', { chatId: 'oc_test', text: 'hi' }).catch((e: unknown) => e);
+
+      expect(error).not.toBeInstanceOf(ChannelApiDeliveryUnknownError);
+      expect((error as Error).message).toBe('CHANNEL_API_NOT_AVAILABLE: REST sendMessage (fetch failed)');
     });
 
     it('should GET listTempChats without a body or auth header', async () => {

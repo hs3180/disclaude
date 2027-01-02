@@ -1471,11 +1471,14 @@ export class MessageHandler {
         }
 
         // Log the incoming message
+        // Issue #5771: carry the resource name and key into the log line so
+        // `history query` can expose them; history-query.ts parses this form.
+        const receivedLog = `[${message_type} received]${fileName ? ` name=<${fileName}>` : ''}${fileKey ? ` key=<${fileKey}>` : ''}${localPath ? ` → ${localPath}` : ''}`;
         await messageLogger.logIncomingMessage(
           message_id,
           extractOpenId(sender) || 'unknown',
           this.toRoutedChatId(chat_id),
-          `[${message_type} received]${localPath ? ` → ${localPath}` : ''}`,
+          receivedLog,
           message_type,
           create_time
         );
@@ -1754,7 +1757,7 @@ export class MessageHandler {
           await this.callbacks.sendMessage({
             chatId: chat_id,
             type: 'text',
-            text: '当前操作未注册或暂时不可用，请让 agent 确认鉴权操作名称。',
+            text: '当前操作未注册或暂时不可用，请让 agent 确认私密输入操作名称。',
           });
         }
         return;

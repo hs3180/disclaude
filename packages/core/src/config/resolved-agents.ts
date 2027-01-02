@@ -28,7 +28,7 @@ const CONFIG_KEYS = new Set([
   '_source',
   '_fromFile',
 ]);
-const BACKENDS = new Set(['claude', 'pi', 'codex', 'dsh', 'miniswe']);
+const BACKENDS = new Set(['claude', 'pi', 'codex', 'dsh', 'miniswe', 'agy']);
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 /**
  * Bare Claude Code model aliases (Issue #5679). Claude resolves these to its
@@ -246,10 +246,12 @@ export function resolveConfiguredAgents(
       'codexNetworkAccess',
       'codex',
       'miniswe',
+      'agy',
       'maxConcurrentTasks',
       'enableAgentTeams',
       'autoCompactWindow',
       'sdkTimeoutMs',
+      'progressHeartbeat',
       'claude',
     ]);
     for (const key of Object.keys(raw)) {
@@ -265,7 +267,7 @@ export function resolveConfiguredAgents(
       errors.push(
         name === 'deepseek'
           ? `${field} is unsupported; deepseek runs under the dsh key`
-          : `${field} is unsupported; agents keys must be claude, pi, codex, dsh or miniswe`
+          : `${field} is unsupported; agents keys must be claude, pi, codex, dsh, miniswe or agy`
       );
     }
     if (typeof agent.llm !== 'string' || !Object.hasOwn(llms, agent.llm)) {
@@ -296,6 +298,15 @@ export function resolveConfiguredAgents(
       ) {
         errors.push(`${field}.${key} must be a non-negative integer${key === 'autoCompactWindow' ? ' or auto' : ''}`);
       }
+    }
+    // Issue #5762 (T-120): heartbeat brief switch — only `detail`, only the three values.
+    const heartbeat = agent.progressHeartbeat;
+    if (heartbeat !== undefined && (
+      typeof heartbeat !== 'object' || heartbeat === null || Array.isArray(heartbeat) ||
+      Object.keys(heartbeat).some(key => key !== 'detail') ||
+      (heartbeat.detail !== undefined && !['off', 'tools', 'labels'].includes(heartbeat.detail))
+    )) {
+      errors.push(`${field}.progressHeartbeat.detail must be off, tools or labels`);
     }
     // Per-runtime model pin (r4 review 5948908832 schema step): optional on the
     // binding; resolution falls back to llms.<llm>.defaultModel below.
@@ -391,6 +402,82 @@ export function resolveConfiguredAgents(
         errors.push(`${field}.miniswe requires backend: miniswe`);
       }
     }
+    if (agent.agy !== undefined) {
+      if (!mapping(agent.agy as unknown)) {
+        errors.push(`${field}.agy must be a mapping`);
+      } else {
+        const allowedAgy = [
+          'binary',
+          'home',
+          'transport',
+          'mode',
+          'timeoutMs',
+          'idleTimeoutMs',
+          'turnStallMs',
+          'approvalPolicy',
+          'spareCount',
+          'spareTtlMs',
+          'maxParked',
+          'keepConversationMs',
+          'maxConversations',
+          'mcpTools',
+          'seedOversizedReplay',
+        ];
+        for (const key of Object.keys(agent.agy)) {
+          if (!allowedAgy.includes(key)) {
+            errors.push(`${field}.agy.${key} is unsupported`);
+          }
+        }
+        for (const key of ['binary', 'home'] as const) {
+          const value = agent.agy[key];
+          if (value !== undefined && (typeof value !== 'string' || !value.trim())) {
+            errors.push(`${field}.agy.${key} must be a non-empty string`);
+          }
+        }
+        if (agent.agy.transport !== undefined && !['auto', 'tui', 'headless'].includes(agent.agy.transport)) {
+          errors.push(`${field}.agy.transport must be auto, tui or headless`);
+        }
+        if (agent.agy.mode !== undefined && !['auto', 'default'].includes(agent.agy.mode)) {
+          errors.push(`${field}.agy.mode must be auto or default`);
+        }
+        if (
+          agent.agy.approvalPolicy !== undefined &&
+          !['ask', 'allow', 'deny'].includes(agent.agy.approvalPolicy)
+        ) {
+          errors.push(`${field}.agy.approvalPolicy must be ask, allow or deny`);
+        }
+        if (agent.agy.mcpTools !== undefined && typeof agent.agy.mcpTools !== 'boolean') {
+          errors.push(`${field}.agy.mcpTools must be a boolean`);
+        }
+        if (
+          agent.agy.seedOversizedReplay !== undefined &&
+          typeof agent.agy.seedOversizedReplay !== 'boolean'
+        ) {
+          errors.push(`${field}.agy.seedOversizedReplay must be a boolean`);
+        }
+        for (const key of ['timeoutMs', 'idleTimeoutMs', 'turnStallMs', 'keepConversationMs'] as const) {
+          const value = agent.agy[key];
+          if (value !== undefined && (!Number.isInteger(value) || value < 0)) {
+            errors.push(`${field}.agy.${key} must be a non-negative integer`);
+          }
+        }
+        if (
+          agent.agy.spareCount !== undefined &&
+          (!Number.isInteger(agent.agy.spareCount) || agent.agy.spareCount < 0 || agent.agy.spareCount > 3)
+        ) {
+          errors.push(`${field}.agy.spareCount must be an integer between 0 and 3`);
+        }
+        for (const key of ['spareTtlMs', 'maxParked', 'maxConversations'] as const) {
+          const value = agent.agy[key];
+          if (value !== undefined && (!Number.isInteger(value) || value <= 0)) {
+            errors.push(`${field}.agy.${key} must be a positive integer`);
+          }
+        }
+      }
+      if (name !== 'agy') {
+        errors.push(`${field}.agy requires backend: agy`);
+      }
+    }
     if (agent.mode !== undefined) {
       if (name !== 'dsh') {
         errors.push(`${field}.mode requires backend: dsh`);
@@ -469,7 +556,7 @@ export function resolveConfiguredAgents(
     // runtime is NOT rejected for API access, and a missing credential is
     // never silently read as the chatgpt method.
     const llmVia = llm.via ?? (llm.api !== undefined ? 'api' : 'chatgpt');
-    if (llm.via === 'chatgpt' && name !== 'codex') {
+    if (llm.via === 'chatgpt' && name !== 'codex' && name !== 'agy') {
       errors.push(
         `${field}: llms.${agent.llm}.via chatgpt requires backend: codex — the ChatGPT login is managed by the Codex CLI`
       );
@@ -608,6 +695,11 @@ export function validateResolvedAgent(preset: AgentRuntime): string | undefined 
   }
   if (preset.missingEnvReferences?.length) {
     return `External environment references are missing or empty: ${preset.missingEnvReferences.join(', ')}`;
+  }
+  if (preset.agentBackend === 'agy') {
+    // Antigravity owns its Google sign-in and quota (isolated HOME, `agy acp
+    // --login`); no API credential from llms.*.api is used by this backend.
+    return undefined;
   }
   if (preset.agentBackend === 'codex') {
     // ChatGPT access (Issue #5338): the login state lives in the Codex CLI

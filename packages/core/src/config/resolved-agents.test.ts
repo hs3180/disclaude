@@ -70,6 +70,23 @@ describe('named runtime and LLM configuration', () => {
     const result = resolveConfiguredAgents(config);
     expect(result.ok && result.presets.claude.autoCompactWindow).toBe('auto');
   });
+  it('accepts the progress-heartbeat brief switch on a runtime and carries it into the preset (Issue #5762)', () => {
+    const config = configuration();
+    config.agents!.claude.progressHeartbeat = { detail: 'tools' };
+    expect(validateConfig(config)).toBe(true);
+    const result = resolveConfiguredAgents(config);
+    expect(result.ok && result.presets.claude.progressHeartbeat?.detail).toBe('tools');
+  });
+  it('rejects an unknown progressHeartbeat key or detail value (Issue #5762)', () => {
+    const config = configuration();
+    config.agents!.claude.progressHeartbeat = { detail: 'verbose' } as never;
+    const result = resolveConfiguredAgents(config);
+    expect(result.ok).toBe(false);
+    if (result.ok) {
+      return;
+    }
+    expect(result.errors).toContain('agents.claude.progressHeartbeat.detail must be off, tools or labels');
+  });
   it('accepts a defaultHarness that names a configured runtime', () => {
     const config = configuration();
     config.defaultHarness = 'claude';
@@ -1263,5 +1280,29 @@ describe('per-runtime model pin', () => {
     expect(result.ok ? [] : result.errors).toContain(
       'agents.claude.model must be a non-empty string when set'
     );
+  });
+});
+
+describe('agy settings validation', () => {
+  it('accepts seedOversizedReplay boolean and rejects non-boolean values', () => {
+    const valid = configuration();
+    valid.agents!.agy = {
+      llm: 'daily',
+      agy: { spareCount: 0, seedOversizedReplay: true },
+    };
+    const ok = resolveConfiguredAgents(valid);
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.presets.agy.agy).toMatchObject({ spareCount: 0, seedOversizedReplay: true });
+    }
+
+    const invalid = configuration();
+    invalid.agents!.agy = {
+      llm: 'daily',
+      agy: { seedOversizedReplay: 'yes' as never },
+    };
+    const bad = resolveConfiguredAgents(invalid);
+    expect(bad.ok).toBe(false);
+    expect(bad.ok ? [] : bad.errors).toContain('agents.agy.agy.seedOversizedReplay must be a boolean');
   });
 });
