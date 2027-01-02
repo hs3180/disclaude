@@ -3,6 +3,7 @@ import path from 'node:path';
 import { JupyterDiagnosticError, type DatalayerJupyterClient } from '@disclaude/core/jupyter';
 import { NotebookTools, createArtifactDirectory, notebookIdentifier } from './notebook-tools.js';
 import { JupyterProjectConfigStore } from './project-config-store.js';
+import { trackExecution } from './execution-tracker.js';
 
 const commands = [
   'list',
@@ -15,6 +16,7 @@ const commands = [
   'delete-cell',
   'execute',
   'status',
+  'wait-execution',
   'reconcile',
   'stop',
   'interrupt',
@@ -58,6 +60,15 @@ Options:
                         kernel execution. Terminal results distinguish
                         completed/failed/cancelled; wait:{state:"timeout"}
                         plus the still-running state marks a wait timeout.
+  --poll-interval S    wait-execution only: seconds between progress polls
+                        (default 5). Each poll prints one progress record on
+                        stderr; stdout keeps the single final JSON result.
+
+wait-execution takes the original notebookId/runId and tracks one kernel
+execution to completion: state per poll, execution_count once committed, and
+stdout bytes delivered since the previous poll. It never re-submits the cell
+and never cancels the run; wait:{state:"timeout",runPreserved:true} marks a
+wait timeout. Like status --wait it holds no Project lock while sleeping.
 
 Credentials: environment > .env > interactive input. Connection is lazy.
 The selected env-file path is reported; credential values and cookies stay private.
@@ -102,8 +113,10 @@ export interface NotebookCLIOptions {
   interactive?: boolean;
   verbose?: boolean;
   wait?: boolean;
-  /** Seconds; requires --wait. */
+  /** Seconds; requires --wait, or the wait-execution command. */
   timeoutSeconds?: number;
+  /** Seconds between wait-execution progress polls. */
+  pollIntervalSeconds?: number;
 }
 export interface NotebookCLIConnection {
   client: DatalayerJupyterClient;
@@ -121,6 +134,18 @@ const runtimeProbeCommand = {
   outputSchema: {
     type: 'object', required: ['schema', 'host', 'gpus'],
     description: 'disclaude.jupyter-runtime.v1; host.id is sha256:<64 lowercase hex> or null; gpus.uuids is a sorted unique GPU-* list or null with state=unknown.',
+  },
+};
+
+const waitExecutionCommand = {
+  command: 'wait-execution',
+  description:
+    'Wait for and track one kernel execution by its original notebookId/runId: polls status on an interval (CLI --poll-interval, default 5s), prints one progress record per poll on stderr (state, execution_count once committed, stdout bytes since the previous poll) and returns the terminal status, or wait:{state:"timeout",runPreserved:true}. Never re-submits the cell and never cancels the run.',
+  inputSchema: {
+    type: 'object',
+    properties: { notebookId: { type: 'string' }, runId: { type: 'string' } },
+    required: ['notebookId', 'runId'],
+    additionalProperties: false,
   },
 };
 
@@ -328,6 +353,21 @@ export function parseNotebookOptions(args: string[]): NotebookCLIOptions {
       i++;
       continue;
     }
+    if (flag === '--poll-interval') {
+      if (seen.has('poll-interval')) { invalid('Repeated poll-interval option'); }
+      const raw = args[i + 1];
+      if (raw === undefined || raw.startsWith('--')) {
+        invalid('--poll-interval requires a positive seconds value');
+      }
+      const seconds = Number(raw);
+      if (!Number.isFinite(seconds) || seconds < 1 || seconds > 3600) {
+        invalid('Invalid --poll-interval seconds; use a number of seconds from 1 up to 3600');
+      }
+      seen.add('poll-interval');
+      options.pollIntervalSeconds = seconds;
+      i++;
+      continue;
+    }
     const name = names[flag as keyof typeof names];
     if (!name || seen.has(name) || !args[i + 1] || args[i + 1].startsWith('--')) {
       invalid('Unknown, repeated or empty Jupyter option');
@@ -341,8 +381,11 @@ export function parseNotebookOptions(args: string[]): NotebookCLIOptions {
   if (options.wait && !['execute', 'status'].includes(options.command)) {
     invalid('--wait is only valid for execute and status');
   }
-  if (options.timeoutSeconds !== undefined && !options.wait) {
+  if (options.timeoutSeconds !== undefined && !options.wait && options.command !== 'wait-execution') {
     invalid('--timeout requires --wait');
+  }
+  if (options.pollIntervalSeconds !== undefined && options.command !== 'wait-execution') {
+    invalid('--poll-interval is only valid for wait-execution');
   }
   if (!/^[A-Za-z0-9_-]{1,200}$/.test(options.connectionId)) {
     invalid('Invalid connection ID');
@@ -495,6 +538,7 @@ export async function runNotebookCommand(
         unlinkCommand,
         interruptCommand,
         runtimeProbeCommand,
+        waitExecutionCommand,
       ];
     }
     if (options.command === 'list') {
@@ -624,6 +668,19 @@ export async function runNotebookCommand(
       }
       const input = notebookInput(options.inputFile, readInput);
       waitInput = input as Record<string, unknown>;
+      if (options.command === 'wait-execution') {
+        // Input validation only: the tracking loop runs after this lock is
+        // released and re-acquires it per status poll (see below).
+        const record = input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : {};
+        if (
+          typeof record.notebookId !== 'string' || !record.notebookId ||
+          typeof record.runId !== 'string' || !record.runId ||
+          Object.keys(record).some((field) => !['notebookId', 'runId'].includes(field))
+        ) {
+          throw new Error('Invalid wait-execution input; the original notebookId and runId are required');
+        }
+        return null;
+      }
       if (options.command === 'interrupt') {
         return interruptKernel(root, input, connection, signal);
       }
@@ -647,6 +704,26 @@ export async function runNotebookCommand(
       }
       return materializeImages(root, result);
     });
+    if (options.command === 'wait-execution') {
+      // Same lock discipline as status --wait: the loop sleeps outside the
+      // Project CLI lock and re-acquires it per status poll, so progress
+      // status, follow-up execute and stop keep working during a long wait.
+      const statusTool = tools.tools.find((candidate) => candidate.name === 'notebook_status');
+      if (!statusTool) {
+        throw new Error('Tracking needs the notebook_status tool');
+      }
+      const tracked = await trackExecution(waitInput as { notebookId: string; runId: string }, {
+        timeoutSeconds: options.timeoutSeconds ?? 600,
+        intervalSeconds: options.pollIntervalSeconds ?? 5,
+        signal,
+        observe: (statusInput) =>
+          withNotebookLock(root, () => statusTool.execute(statusInput, { signal })),
+        onProgress: (progress) => {
+          process.stderr.write(`${JSON.stringify({ jupyterProgress: progress })}\n`);
+        },
+      });
+      return materializeImages(root, tracked);
+    }
     if (!options.wait) {
       return initial;
     }

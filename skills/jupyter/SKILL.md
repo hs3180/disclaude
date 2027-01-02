@@ -69,6 +69,14 @@ for the current JSON input schemas and [README.md](./README.md) for setup.
    `stdout.nextCursor` returns incremental stdout; the wait loop holds no
    Project lock while sleeping, and a transient lock collision with an
    in-flight poll is a retriable error, not a run-state change.
+   To follow a run's progress rather than only its end, `wait-execution`
+   with the original `notebookId`/`runId` (`--timeout S`, `--poll-interval S`,
+   default 5s) polls status on that interval and prints one progress record
+   per poll on stderr (run state, `executionCount` once the kernel committed
+   it, stdout bytes since the previous poll); stdout carries the single final
+   status with `wait.state` completed/failed/cancelled or timeout
+   (`runPreserved:true`). It never re-submits the cell and never cancels the
+   run, and holds no Project lock while sleeping.
 4. Stop remote work with `stop` and its original `notebookId`/`runId`. Only
    `stopConfirmed: true` confirms cancellation. Chat `/stop` stops inference;
    remote executions remain independent. Do not claim the kernel stopped
@@ -103,6 +111,17 @@ for the current JSON input schemas and [README.md](./README.md) for setup.
    existing channel skill to send those files with the request's chat/thread
    identifiers. Check its delivery result before claiming success; inspect an
    uncertain delivery before retrying. Cite the report revision in the summary.
+
+Text files (`.py`, `.md`, …) opened in RTC collaboration mode live in a YDoc
+room, not only on disk. A failed or deferred save can leave the room newer
+than the disk; idle rooms are destroyed after 60s with a final flush, but
+inside that window — or when that flush itself fails — the disk stays stale
+while Lab keeps showing the edited buffer. After manually editing a text file
+in RTC mode, verify the disk content before running it: kernels and
+terminals execute the disk bytes, not the editor buffer. Read the file back
+from the kernel side (for example `print(open("script.py").read())` in a
+cell) and compare it with the edited buffer; re-check after the 60s idle-room
+final flush when they differ.
 
 Failures carry a safe layer/code and, for HTTP, a scrubbed server excerpt. Use
 `--verbose` for phase diagnostics; never print raw upstream exceptions. Read

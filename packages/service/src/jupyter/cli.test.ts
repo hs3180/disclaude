@@ -143,7 +143,7 @@ describe('Optional Jupyter CLI boundary', () => {
       'list', 'describe', 'read-cell', 'insert-cell', 'edit-cell', 'move-cell',
       'delete-cell', 'execute', 'status', 'reconcile', 'stop', 'observe-image',
       'import-file', 'download-report', 'export',
-      'check', 'link', 'create', 'unlink', 'interrupt', 'runtime-probe',
+      'check', 'link', 'create', 'unlink', 'interrupt', 'runtime-probe', 'wait-execution',
     ]);
     for (const entry of entries) {
       expect(entry.inputSchema.type).toBe('object');
@@ -829,4 +829,76 @@ describe('Jupyter CLI wait options (#5320)', () => {
     expect(result.wait.state).toBe('completed');
     expect(fs.existsSync(path.join(directory, '.jupyter', 'cli.lock'))).toBe(false);
   }, 15000);
+});
+
+describe('Jupyter wait-execution command (#5750)', () => {
+  it('tracks a run per poll, prints progress on stderr and returns the terminal status', async () => {
+    const directory = root();
+    const f = connection();
+    const reference = {
+      connectionId: 'configured',
+      serverNamespace: 'endpoint-fingerprint',
+      documentId: 'document-1',
+      contentPath: 'research.ipynb',
+    };
+    new JupyterProjectConfigStore(directory).linkNotebook(reference);
+    const journal = new DatalayerRunStore(directory);
+    journal.reserve('original', { ...reference, cellId: 'cell', sourceHash: 'a'.repeat(64), kernelId: 'kernel-1' });
+    journal.update('original', {
+      state: 'running',
+      handle: { requestId: 'request-original' } as never,
+      observation: { state: 'running', httpStatus: 202, result: { outputs: [] } },
+    });
+    const observations = [
+      { state: 'running', httpStatus: 202, result: { outputs: [{ output_type: 'stream', name: 'stdout', text: 'mid-run' }] } },
+      { state: 'completed', httpStatus: 200, result: { execution_count: 1, outputs: [{ output_type: 'stream', name: 'stdout', text: 'mid-run' }] } },
+    ];
+    const client = { ...f.client, observe: vi.fn(() => Promise.resolve(observations.shift())) };
+    const resolve = vi.fn((): Promise<NotebookCLIConnection> =>
+      Promise.resolve({ client: client as unknown as DatalayerJupyterClient, connectionId: 'configured', namespace: 'endpoint-fingerprint' })
+    );
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const result = (await runNotebookCommand(
+        parseNotebookOptions(['wait-execution', '--project-dir', directory, '--input-file', '-', '--poll-interval', '1', '--timeout', '30']),
+        resolve,
+        signal,
+        () => JSON.stringify({ notebookId: notebookIdentifier(reference), runId: 'original' })
+      )) as { state: string; wait: { state: string }; polls: number; result: { executionCount: number }; progress: Array<{ poll: number; state: string; stdoutBytes: number; executionCount?: number }> };
+      expect(result.state).toBe('completed');
+      expect(result.wait.state).toBe('completed');
+      expect(result.result.executionCount).toBe(1);
+      expect(result.progress[1].executionCount).toBe(1);
+      expect(result.polls).toBe(2);
+      expect(result.progress.map((sample) => [sample.poll, sample.state, sample.stdoutBytes])).toEqual([[1, 'running', 7], [2, 'completed', 0]]);
+      const lines = stderr.mock.calls.map((call) => JSON.parse(String(call[0]))).filter((line) => line.jupyterProgress);
+      expect(lines.map((line) => line.jupyterProgress.state)).toEqual(['running', 'completed']);
+      // The stdout cursor of the first poll is passed back to the second one.
+      expect(client.observe).toHaveBeenCalledTimes(2);
+      expect(fs.existsSync(path.join(directory, '.jupyter', 'cli.lock'))).toBe(false);
+      expect(f.resolve).not.toHaveBeenCalled();
+    } finally {
+      stderr.mockRestore();
+    }
+  }, 15000);
+
+  it('rejects the input before any connection when the original ids are missing', async () => {
+    const f = connection();
+    await expect(runNotebookCommand(
+      parseNotebookOptions(['wait-execution', '--project-dir', root(), '--input-file', '-']),
+      f.resolve, signal, () => JSON.stringify({ notebookId: 'owned' })
+    )).rejects.toThrow('wait-execution input');
+    expect(f.resolve).not.toHaveBeenCalled();
+    expect(f.client.openDocument).not.toHaveBeenCalled();
+  });
+
+  it('scopes --poll-interval and --timeout to wait-execution', () => {
+    const scoped = parseNotebookOptions(['wait-execution', '--input-file', '-', '--timeout', '30', '--poll-interval', '2']);
+    expect(scoped).toMatchObject({ command: 'wait-execution', timeoutSeconds: 30, pollIntervalSeconds: 2 });
+    expect(scoped.wait).toBeUndefined();
+    expect(() => parseNotebookOptions(['status', '--input-file', '-', '--poll-interval', '2'])).toThrow(/only valid for wait-execution/);
+    expect(() => parseNotebookOptions(['wait-execution', '--poll-interval', '0'])).toThrow(/from 1 up to 3600/);
+    expect(() => parseNotebookOptions(['wait-execution', '--poll-interval', '1', '--poll-interval', '1'])).toThrow(/Repeated/);
+    expect(() => parseNotebookOptions(['wait-execution', '--wait'])).toThrow(/only valid for execute and status/);
+  });
 });
