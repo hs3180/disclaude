@@ -21,6 +21,15 @@ function describeFailedMedia(update: WeChatUpdate): string {
 }
 const RETRY_MS = 5_000;
 const RETENTION_MS = 24 * 60 * 60_000;
+/** Prefix of a ready attachment turn without a remembered request (#5754). #5181: an attachment
+ * alone must not reuse an earlier request. #5804: when no new instruction accompanies the
+ * attachment, the earlier answered question is not to be applied to it either — the model states
+ * what the attachment is and waits for its purpose. Text that joins the same turn (merge window)
+ * or a remembered request supplies the instruction, so the clause does not apply then. */
+const ATTACHMENT_NOTICE_PREFIX = '[Attachments from an earlier message are now available. '
+  + 'Later user instructions take precedence; do not restart or repeat already completed work. '
+  + 'If no new instruction accompanies this message, do not apply an earlier question or task to the attachment: '
+  + 'state briefly and neutrally what the attachment is, then wait for the user to say what they want done with it.]';
 type Attachments = NonNullable<IncomingMessage['attachments']>;
 export type { MediaInboxEntry } from './media-inbox-state.js';
 
@@ -159,12 +168,12 @@ export class WeChatMediaInbox {
         if (signal.aborted) { entry.state = 'pending'; await this.persist(); return; }
         try {
           // #5754: with a remembered same-peer request, one turn resumes the original text
-          // together with the now-available media; without it the generic prefix is unchanged.
+          // together with the now-available media; without it the generic notice is used.
           const pending = entry.pendingRequest;
           await this.accept({ ...message,
             content: pending
               ? `[系统注记: 此前发送的附件已就绪,现连同您稍后发送的最新文字一并送达,请按该文字处理附件]\n\n${pending.text}\n\n${message.content}`
-              : `[Attachments from an earlier message are now available. Later user instructions take precedence; do not restart or repeat already completed work.]\n\n${message.content}`,
+              : `${ATTACHMENT_NOTICE_PREFIX}\n\n${message.content}`,
             metadata: { ...message.metadata, attachmentRecovery: { state: 'completed', failures: entry.failures,
               recoveryId: entry.recoveryId, originalMessageId: entry.id, originalTimestamp: message.timestamp,
               ...(pending ? { resumedRequest: true, resumedFromMessageId: pending.messageId } : {}) } } });
