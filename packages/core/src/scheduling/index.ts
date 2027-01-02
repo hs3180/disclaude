@@ -28,6 +28,17 @@ export {
   type TaskFailureStoreOptions,
 } from './task-failure-store.js';
 
+// Fixed-text outbound lane (Issue #5777: at-most-once per occurrence)
+export {
+  FixedTextDeliveryStore,
+  formatFixedTextOccurrence,
+  type FixedTextDeliveryRecord,
+  type FixedTextDeliveryState,
+  type FixedTextDeliveryStoreOptions,
+  type ReservationResult,
+  type SettledDeliveryState,
+} from './fixed-text-delivery-store.js';
+
 // Bot Chat Mapping (Issue #2947: context-to-chatId mapping)
 export {
   BotChatMappingStore,

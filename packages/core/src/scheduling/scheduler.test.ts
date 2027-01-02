@@ -23,6 +23,7 @@ import {
 } from './scheduler.js';
 import { TurnSupersededError } from '../messaging/turn-superseded-error.js';
 import { TaskFailureStore } from './task-failure-store.js';
+import { FixedTextDeliveryStore } from './fixed-text-delivery-store.js';
 import { OccurrenceStore } from './occurrence-store.js';
 import { classifyOccurrence } from './schedule-occurrence.js';
 import type { ScheduleManager } from './schedule-manager.js';
@@ -1928,6 +1929,580 @@ describe('Scheduler', () => {
     });
   });
 
+  describe('executeTask fixed-text outbound lane (Issue #5777)', () => {
+    const fixedTextTask = (overrides: Partial<ScheduledTask> = {}): ScheduledTask => ({
+      id: 'fixed-1',
+      name: 'Fixed reminder',
+      cron: '* * * * *',
+      chatId: 'oc_busy',
+      text: 'Standup in 10 minutes',
+      enabled: true,
+      createdAt: '2026-01-01T00:00:00Z',
+      ...overrides,
+    });
+
+    function createLaneScheduler(callbacks: SchedulerCallbacks): Scheduler {
+      return new Scheduler({
+        scheduleManager: mockScheduleManager,
+        callbacks,
+        inputMessageRouter: mockRouter,
+        jobFactory: testJobFactory,
+      });
+    }
+
+    it('should deliver the fixed text once while the chat is busy, without routing or consulting the busy gate', async () => {
+      const task = fixedTextTask();
+      vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+      const isChatBusy = vi.fn(() => true);
+      const sendMessage = vi.fn().mockResolvedValue('om_fixed_1');
+      const laneScheduler = createLaneScheduler({ sendMessage, isChatBusy });
+      laneScheduler.addTask(task);
+
+      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+      await vi.waitFor(() => {
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+      }, { timeout: 2000 });
+      await flushPending();
+
+      expect(sendMessage).toHaveBeenCalledWith('oc_busy', 'Standup in 10 minutes');
+      expect(isChatBusy).not.toHaveBeenCalled();
+      expect(mockRouterAsMock.route).not.toHaveBeenCalled();
+      expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
+    });
+
+    it('should not block a prompt schedule of the same chat while a fixed-text delivery is in flight', async () => {
+      let release!: (messageId: string) => void;
+      const fixed = fixedTextTask();
+      // Only the fixed body hangs; the prompt task's start notice resolves.
+      const sendMessage = vi.fn().mockImplementation(
+        (_chatId: string, message: string) => (message === fixed.text
+          ? new Promise<string | void>((resolve) => { release = resolve; })
+          : Promise.resolve(undefined)),
+      );
+      const isChatBusy = vi.fn(() => false);
+      const laneScheduler = createLaneScheduler({ sendMessage, isChatBusy });
+      const promptTask = createTask({ id: 'prompt-1', chatId: 'oc_busy' });
+      vi.mocked(mockScheduleManager.get).mockImplementation(
+        (id: string) => Promise.resolve(id === fixed.id ? fixed : promptTask),
+      );
+      laneScheduler.addTask(fixed);
+      laneScheduler.addTask(promptTask);
+
+      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+      await vi.waitFor(() => {
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+      }, { timeout: 2000 });
+      // The in-flight delivery owns neither the chat nor the prompt task.
+      void laneScheduler.getActiveJobs()[1].job.fireOnTick();
+      await vi.waitFor(() => {
+        expect(mockRouterAsMock.route).toHaveBeenCalledTimes(1);
+      }, { timeout: 2000 });
+
+      release('om_fixed_1');
+      await flushPending();
+      // The prompt task's own start notice uses sendMessage too; the fixed
+      // body itself went out exactly once.
+      expect(sendMessage.mock.calls.filter(([, message]) => message === fixed.text)).toHaveLength(1);
+    });
+
+    it('should report a duplicate tick instead of queueing a second send while a delivery is in flight', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      try {
+        let release!: (messageId: string) => void;
+        const sendMessage = vi.fn().mockImplementation(
+          () => new Promise<string | void>((resolve) => { release = resolve; }),
+        );
+        const task = fixedTextTask();
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        const laneScheduler = createLaneScheduler({ sendMessage });
+        laneScheduler.addTask(task);
+
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(1);
+        }, { timeout: 2000 });
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await flushPending();
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+
+        release('om_fixed_1');
+        await flushPending();
+        // The lane is free again and a new minute is a new occurrence, so a
+        // later tick delivers once more.
+        vi.setSystemTime(new Date('2026-12-04T22:41:00Z'));
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(2);
+        }, { timeout: 2000 });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should deliver one occurrence once, even when the tick repeats within the scheduled minute', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:20Z'));
+      try {
+        const task = fixedTextTask({ timezone: 'UTC' });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        const sendMessage = vi.fn().mockResolvedValue(undefined);
+        const laneScheduler = createLaneScheduler({ sendMessage });
+        laneScheduler.addTask(task);
+
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await flushPending(8);
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+
+        // Same occurrence (22:40 UTC): a repeated tick must not send again,
+        // even though the lane is free again.
+        vi.setSystemTime(new Date('2026-12-04T22:40:50Z'));
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await flushPending(8);
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+
+        // The next minute is a new, independent occurrence.
+        vi.setSystemTime(new Date('2026-12-04T22:41:00Z'));
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(2);
+        }, { timeout: 2000 });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should persist the reservation and record the transport outcome of the occurrence', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      try {
+        const task = fixedTextTask({ timezone: 'UTC' });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        const sendMessage = vi.fn().mockResolvedValue('om_fixed_1');
+        const deliveryStore = {
+          reserve: vi.fn().mockResolvedValue({ kind: 'reserved' }),
+          settle: vi.fn().mockResolvedValue(undefined),
+        } as unknown as FixedTextDeliveryStore;
+        const laneScheduler = new Scheduler({
+          scheduleManager: mockScheduleManager,
+          callbacks: { sendMessage },
+          inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory,
+          deliveryStore,
+        });
+        laneScheduler.addTask(task);
+
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(1);
+        }, { timeout: 2000 });
+        await flushPending(8);
+        expect(deliveryStore.reserve).toHaveBeenCalledWith('fixed-1', 'fixed-1@2026-12-04T22:40+00:00');
+        expect(deliveryStore.settle).toHaveBeenCalledWith('fixed-1', 'fixed-1@2026-12-04T22:40+00:00', 'accepted', { messageId: 'om_fixed_1' });
+
+        // A rejected transport settles the next occurrence as rejected, once.
+        sendMessage.mockRejectedValueOnce(new Error('feishu 500'));
+        vi.setSystemTime(new Date('2026-12-04T22:41:00Z'));
+        await expectNoUnhandledRejection(async () => {
+          void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+          await flushPending(8);
+        });
+        // Body, then the independent failure alert on the rejected occurrence's key.
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(3);
+        }, { timeout: 2000 });
+        expect(sendMessage.mock.calls[2][1]).toContain('fixed-1@2026-12-04T22:41+00:00');
+        expect(deliveryStore.settle).toHaveBeenLastCalledWith('fixed-1', 'fixed-1@2026-12-04T22:41+00:00', 'rejected', { reason: 'Error' });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should stop waiting on a hung transport, record uncertain, release the lane and never resend the occurrence', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      try {
+        const task = fixedTextTask({ timezone: 'UTC' });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        // The first call hangs until the test releases it; later calls answer.
+        let releaseFirst!: (messageId: string | void) => void;
+        let calls = 0;
+        const sendMessage = vi.fn().mockImplementation(
+          () => (++calls === 1
+            ? new Promise<string | void>((resolve) => { releaseFirst = resolve; })
+            : Promise.resolve('om_fixed_2')),
+        );
+        const deliveryStore = {
+          reserve: vi.fn().mockResolvedValue({ kind: 'reserved' }),
+          settle: vi.fn().mockResolvedValue(undefined),
+        } as unknown as FixedTextDeliveryStore;
+        const laneScheduler = new Scheduler({
+          scheduleManager: mockScheduleManager,
+          callbacks: { sendMessage },
+          inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory,
+          deliveryStore,
+          outboundDeliveryTimeoutMs: 200,
+        });
+        laneScheduler.addTask(task);
+
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(deliveryStore.settle).toHaveBeenCalledWith(
+            'fixed-1', 'fixed-1@2026-12-04T22:40+00:00', 'uncertain', { reason: 'transport-timeout' },
+          );
+        }, { timeout: 2000 });
+        // The independent failure alert follows on the original occurrence
+        // key (Issue #5777 ⑤) — a notice, distinct from the reminder body.
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(2);
+        }, { timeout: 2000 });
+        expect(sendMessage.mock.calls[1][0]).toBe('oc_busy');
+        expect(sendMessage.mock.calls[1][1]).toContain('fixed-1@2026-12-04T22:40+00:00');
+        expect(sendMessage.mock.calls[1][1]).toContain('不会自动重发');
+        expect(sendMessage.mock.calls[1][1]).not.toBe(task.text);
+        await flushPending(8);
+
+        // The lane is free again: the next minute is a new, independent occurrence.
+        vi.setSystemTime(new Date('2026-12-04T22:41:00Z'));
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(3);
+        }, { timeout: 2000 });
+        await flushPending(8);
+        expect(deliveryStore.settle).toHaveBeenLastCalledWith(
+          'fixed-1', 'fixed-1@2026-12-04T22:41+00:00', 'accepted', { messageId: 'om_fixed_2' },
+        );
+
+        // A late answer for the timed-out occurrence only logs: the record
+        // stays `uncertain` (one settle per key) and nothing is resent.
+        releaseFirst('om_late_1');
+        await flushPending(8);
+        expect(sendMessage).toHaveBeenCalledTimes(3);
+        const settledKeys = vi.mocked(deliveryStore.settle).mock.calls.map(([, key]) => key);
+        expect(settledKeys.filter((key) => key === 'fixed-1@2026-12-04T22:40+00:00')).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should raise one independent failure alert on the occurrence key for an uncertain delivery, never a resend of the body', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      try {
+        const task = fixedTextTask({ timezone: 'UTC' });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        // The body hangs forever; the alert answers at once.
+        const sendMessage = vi.fn().mockImplementation(
+          (_chatId: string, message: string) => (message === task.text
+            ? new Promise<string | void>(() => {})
+            : Promise.resolve('om_alert_1')),
+        );
+        const deliveryStore = {
+          reserve: vi.fn().mockResolvedValue({ kind: 'reserved' }),
+          settle: vi.fn().mockResolvedValue(undefined),
+        } as unknown as FixedTextDeliveryStore;
+        const laneScheduler = new Scheduler({
+          scheduleManager: mockScheduleManager,
+          callbacks: { sendMessage },
+          inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory,
+          deliveryStore,
+          outboundDeliveryTimeoutMs: 200,
+        });
+        laneScheduler.addTask(task);
+
+        await expectNoUnhandledRejection(async () => {
+          void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+          await flushPending(8);
+        });
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(2);
+        }, { timeout: 2000 });
+        await flushPending(8);
+
+        const bodyCalls = sendMessage.mock.calls.filter(([, message]) => message === task.text);
+        const alertCalls = sendMessage.mock.calls.filter(([, message]) => message !== task.text);
+        expect(bodyCalls).toHaveLength(1);
+        expect(alertCalls).toHaveLength(1);
+        const [[alertChat, alertText]] = alertCalls;
+        expect(alertChat).toBe('oc_busy');
+        expect(alertText).toContain('⚠️ 定时提醒「Fixed reminder」未送达');
+        expect(alertText).toContain('原定发生 fixed-1@2026-12-04T22:40+00:00');
+        expect(alertText).toContain('投递结果未知');
+        expect(alertText).toContain('该次提醒不会自动重发');
+        // The record is the outcome, not the alert: one settle, `uncertain`.
+        expect(deliveryStore.settle).toHaveBeenCalledTimes(1);
+        expect(deliveryStore.settle).toHaveBeenCalledWith(
+          'fixed-1', 'fixed-1@2026-12-04T22:40+00:00', 'uncertain', { reason: 'transport-timeout' },
+        );
+        expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should surface no unhandled rejection when the timed-out transport fails late', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      try {
+        const task = fixedTextTask({ timezone: 'UTC' });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        let rejectTransport!: (error: Error) => void;
+        // Only the body hangs; the failure alert (Issue #5777 ⑤) answers at once.
+        const sendMessage = vi.fn().mockImplementation(
+          (_chatId: string, message: string) => (message === task.text
+            ? new Promise<string | void>((_resolve, reject) => { rejectTransport = reject; })
+            : Promise.resolve('om_alert_1')),
+        );
+        const deliveryStore = {
+          reserve: vi.fn().mockResolvedValue({ kind: 'reserved' }),
+          settle: vi.fn().mockResolvedValue(undefined),
+        } as unknown as FixedTextDeliveryStore;
+        const laneScheduler = new Scheduler({
+          scheduleManager: mockScheduleManager,
+          callbacks: { sendMessage },
+          inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory,
+          deliveryStore,
+          outboundDeliveryTimeoutMs: 200,
+        });
+        laneScheduler.addTask(task);
+
+        await expectNoUnhandledRejection(async () => {
+          void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+          await vi.waitFor(() => {
+            expect(deliveryStore.settle).toHaveBeenCalledTimes(1);
+          }, { timeout: 2000 });
+          rejectTransport(new Error('transport died after the wait ended'));
+          await flushPending(8);
+        });
+        expect(deliveryStore.settle).toHaveBeenLastCalledWith(
+          'fixed-1', 'fixed-1@2026-12-04T22:40+00:00', 'uncertain', { reason: 'transport-timeout' },
+        );
+        // The failure alert is the second send; the late rejection adds none.
+        expect(sendMessage).toHaveBeenCalledTimes(2);
+        expect(sendMessage.mock.calls[1][1]).toContain('fixed-1@2026-12-04T22:40+00:00');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('should leave the body unattempted when the occurrence reservation cannot be persisted', async () => {
+      const task = fixedTextTask();
+      vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+      const sendMessage = vi.fn().mockResolvedValue(undefined);
+      const deliveryStore = {
+        reserve: vi.fn().mockResolvedValue({ kind: 'persist-failed' }),
+        settle: vi.fn().mockResolvedValue(undefined),
+      } as unknown as FixedTextDeliveryStore;
+      const laneScheduler = new Scheduler({
+        scheduleManager: mockScheduleManager,
+        callbacks: { sendMessage },
+        inputMessageRouter: mockRouter,
+        jobFactory: testJobFactory,
+        deliveryStore,
+      });
+      laneScheduler.addTask(task);
+
+      await expectNoUnhandledRejection(async () => {
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await flushPending(8);
+      });
+      // No body attempt — the only send is the independent failure alert on
+      // the occurrence key (Issue #5777 ⑤).
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      expect(sendMessage.mock.calls[0][0]).toBe('oc_busy');
+      expect(sendMessage.mock.calls[0][1]).not.toBe(task.text);
+      expect(sendMessage.mock.calls[0][1]).toMatch(/fixed-1@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+      expect(sendMessage.mock.calls[0][1]).toContain('不会自动重发');
+      // Nothing was attempted, so there is no outcome to record.
+      expect(deliveryStore.settle).not.toHaveBeenCalled();
+      expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
+    });
+
+    it('should never resend an occurrence that a previous process already attempted', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      const dir = await fsPromises.mkdtemp(path.join(os.tmpdir(), 'fixed-text-lane-'));
+      try {
+        const sendMessage = vi.fn().mockResolvedValue(undefined);
+        const recordFile = path.join(dir, 'fixed-1.json');
+        const settledStateOnDisk = async (occurrenceKey: string): Promise<string | undefined> => {
+          const parsed = JSON.parse(await fsPromises.readFile(recordFile, 'utf-8')) as {
+            deliveries: { occurrenceKey: string; state: string }[];
+          };
+          return parsed.deliveries.find((record) => record.occurrenceKey === occurrenceKey)?.state;
+        };
+        // The previous process died while sending this occurrence: its
+        // reservation is still `reserved` on disk.
+        const previous = new FixedTextDeliveryStore({ dir });
+        await previous.reserve('fixed-1', 'fixed-1@2026-12-04T22:40+00:00');
+
+        const createPersistedScheduler = (): Scheduler => new Scheduler({
+          scheduleManager: mockScheduleManager,
+          callbacks: { sendMessage },
+          inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory,
+          deliveryStore: new FixedTextDeliveryStore({ dir }),
+        });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(fixedTextTask({ timezone: 'UTC' }));
+        const laneScheduler = createPersistedScheduler();
+        laneScheduler.addTask(fixedTextTask({ timezone: 'UTC' }));
+
+        // Same occurrence: settled as uncertain by this start, never resent.
+        // (The store does real file I/O; wait for the recovery to land on disk.)
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => expect(settledStateOnDisk('fixed-1@2026-12-04T22:40+00:00')).resolves.toBe('uncertain'), { timeout: 2000 });
+        await flushPending();
+        expect(sendMessage).not.toHaveBeenCalled();
+
+        // The next minute is a new occurrence and is delivered once; its
+        // outcome is persisted before the lane is released.
+        vi.setSystemTime(new Date('2026-12-04T22:41:00Z'));
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(1);
+        }, { timeout: 2000 });
+        await vi.waitFor(() => expect(settledStateOnDisk('fixed-1@2026-12-04T22:41+00:00')).resolves.toBe('accepted'), { timeout: 2000 });
+
+        // A restart (same records, same minute) does not deliver it again.
+        // Negative check behind real file I/O: give the skipped delivery time
+        // to reach its decision before asserting that nothing was sent.
+        const restarted = createPersistedScheduler();
+        restarted.addTask(fixedTextTask({ timezone: 'UTC' }));
+        void restarted.getActiveJobs()[0].job.fireOnTick();
+        await new Promise<void>((resolve) => { setTimeout(resolve, 150); });
+        await flushPending();
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+        const records = await new FixedTextDeliveryStore({ dir }).list('fixed-1');
+        expect(records.map((record) => [record.occurrenceKey, record.state])).toEqual([
+          ['fixed-1@2026-12-04T22:41+00:00', 'accepted'],
+          ['fixed-1@2026-12-04T22:40+00:00', 'uncertain'],
+        ]);
+      } finally {
+        vi.useRealTimers();
+        await fsPromises.rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it.each([
+      ['definition changed', { text: 'Changed body' }],
+      ['recipient changed', { chatId: 'oc_other' }],
+      ['schedule disabled', { enabled: false }],
+    ])('should leave the body unattempted when %s before the transport call', async (_case, overrides) => {
+      vi.mocked(mockScheduleManager.get).mockResolvedValue(fixedTextTask(overrides));
+      const sendMessage = vi.fn().mockResolvedValue(undefined);
+      const laneScheduler = createLaneScheduler({ sendMessage });
+      laneScheduler.addTask(fixedTextTask());
+
+      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+      await flushPending(8);
+
+      expect(sendMessage).not.toHaveBeenCalled();
+      expect(mockRouterAsMock.route).not.toHaveBeenCalled();
+      expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
+    });
+
+    it('should remove the stale cron job without a body attempt when the schedule file is gone', async () => {
+      vi.mocked(mockScheduleManager.get).mockResolvedValue(undefined);
+      const sendMessage = vi.fn().mockResolvedValue(undefined);
+      const laneScheduler = createLaneScheduler({ sendMessage });
+      laneScheduler.addTask(fixedTextTask());
+
+      void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+      await vi.waitFor(() => {
+        expect(laneScheduler.getActiveJobs()).toHaveLength(0);
+      }, { timeout: 2000 });
+      expect(sendMessage).not.toHaveBeenCalled();
+    });
+
+    it('should record a rejected transport outcome without retrying or an unhandled rejection', async () => {
+      const task = fixedTextTask();
+      vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+      const sendMessage = vi.fn().mockRejectedValue(new Error('feishu 500'));
+      const failureStore = {
+        recordFailure: vi.fn().mockResolvedValue(1),
+        recordSuccess: vi.fn().mockResolvedValue(undefined),
+        getStreak: vi.fn().mockResolvedValue(0),
+      } as unknown as TaskFailureStore;
+      const laneScheduler = new Scheduler({
+        scheduleManager: mockScheduleManager,
+        callbacks: { sendMessage },
+        inputMessageRouter: mockRouter,
+        jobFactory: testJobFactory,
+        failureStore,
+      });
+      laneScheduler.addTask(task);
+
+      await expectNoUnhandledRejection(async () => {
+        void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+        await flushPending(8);
+      });
+
+      // Body, then the independent failure alert on the occurrence key
+      // (Issue #5777 ⑤); the rejecting transport refuses the alert too —
+      // logged, never surfaced, the record stays `rejected`.
+      expect(sendMessage).toHaveBeenCalledTimes(2);
+      expect(sendMessage.mock.calls[1][0]).toBe('oc_busy');
+      expect(sendMessage.mock.calls[1][1]).toContain('定时提醒「Fixed reminder」未送达');
+      expect(sendMessage.mock.calls[1][1]).toMatch(/fixed-1@\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+      expect(sendMessage.mock.calls[1][1]).toContain('传输拒绝(Error)');
+      expect(failureStore.recordFailure).toHaveBeenCalledWith('fixed-1');
+      expect(failureStore.recordSuccess).not.toHaveBeenCalled();
+    });
+
+    it('should keep the transport outcome when the failure-streak store itself fails', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-04T22:40:00Z'));
+      try {
+        const task = fixedTextTask({ timezone: 'UTC' });
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        const sendMessage = vi.fn().mockResolvedValue(undefined);
+        const failureStore = {
+          recordFailure: vi.fn().mockRejectedValue(new Error('EIO')),
+          recordSuccess: vi.fn().mockRejectedValue(new Error('EIO')),
+          getStreak: vi.fn().mockResolvedValue(0),
+        } as unknown as TaskFailureStore;
+        const laneScheduler = new Scheduler({
+          scheduleManager: mockScheduleManager,
+          callbacks: { sendMessage },
+          inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory,
+          failureStore,
+        });
+        laneScheduler.addTask(task);
+
+        // 1) accepted: the streak store failing must not count a rejection.
+        await expectNoUnhandledRejection(async () => {
+          void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+          await flushPending(8);
+        });
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+        expect(failureStore.recordSuccess).toHaveBeenCalledTimes(1);
+        expect(failureStore.recordFailure).not.toHaveBeenCalled();
+
+        // 2) rejected (next occurrence): a failing store must not surface an
+        // unhandled rejection.
+        sendMessage.mockRejectedValueOnce(new Error('feishu 500'));
+        vi.setSystemTime(new Date('2026-12-04T22:41:00Z'));
+        await expectNoUnhandledRejection(async () => {
+          void laneScheduler.getActiveJobs()[0].job.fireOnTick();
+          await flushPending(8);
+        });
+        // Body, then the independent failure alert on the rejected occurrence's key.
+        await vi.waitFor(() => {
+          expect(sendMessage).toHaveBeenCalledTimes(3);
+        }, { timeout: 2000 });
+        expect(sendMessage.mock.calls[2][1]).toContain('fixed-1@2026-12-04T22:41+00:00');
+        expect(failureStore.recordFailure).toHaveBeenCalledTimes(1);
+        expect(laneScheduler.isTaskRunning('fixed-1')).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   describe('executeTask stale job detection (Issue #3929)', () => {
     it('should remove cron job and skip execution when schedule file is deleted', async () => {
       // scheduleManager.get() returns undefined = file no longer exists
@@ -2409,6 +2984,70 @@ describe('Scheduler', () => {
       await vi.waitFor(() => expect(store.all()).resolves.toHaveProperty('size', 1));
       const [record] = [...(await store.all()).values()];
       expect(record).toMatchObject({ status: 'completed', scheduledFor: '2026-11-25T00:24:00.000Z', scheduledForLocal: 'unknown', timezone: 'Asia/Shanghai' });
+    });
+
+    describe('fixed-text outbound lane (Issue #5777 integration, rework 1)', () => {
+      const fixedLedgerTask = (): ScheduledTask => ({ ...ledgerTask(), chatId: 'oc_ledger', text: 'Standup in 10 minutes' });
+      const wireFixed = (task = fixedLedgerTask()) => {
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(task);
+        return withLedger(task);
+      };
+
+      it('a delivered fixed-text tick is completed + delivery sent under the same fire instant as prompt ticks', async () => {
+        mockCallbacks.isChatBusy = () => true; // the lane ignores the gate; the ledger still records the tick
+        const s = wireFixed();
+        fire(s);
+        await vi.waitFor(() => expect(recorded()).resolves.toMatchObject({
+          status: 'completed', evidence: 'fixed-text-accepted', delivery: 'sent',
+          taskId: 'tick-ledger', scheduledFor, timezone: 'Asia/Shanghai', cron: '* * * * *',
+        }));
+        expect(mockRouterAsMock.route).not.toHaveBeenCalled();
+        expect([...(await store.all()).keys()]).toEqual([`tick-ledger@${scheduledFor}`]);
+      });
+
+      it('a rejected fixed-text transport is failed + delivery failed, naming the transport error', async () => {
+        vi.mocked(mockCallbacks.sendMessage).mockRejectedValueOnce(new TypeError('feishu down'));
+        const s = wireFixed();
+        fire(s);
+        await vi.waitFor(() => expect(recorded()).resolves.toMatchObject({
+          status: 'failed', evidence: 'fixed-text-rejected:TypeError', delivery: 'failed',
+        }));
+      });
+
+      it('a hung fixed-text transport is unknown + delivery unknown — not failed, never resent', async () => {
+        vi.mocked(mockCallbacks.sendMessage).mockImplementationOnce(() => new Promise<string | void>(() => {}));
+        vi.mocked(mockScheduleManager.get).mockResolvedValue(fixedLedgerTask());
+        const s = new Scheduler({
+          scheduleManager: mockScheduleManager, callbacks: mockCallbacks, inputMessageRouter: mockRouter,
+          jobFactory: testJobFactory, occurrenceStore: store, outboundDeliveryTimeoutMs: 100,
+        });
+        s.addTask(fixedLedgerTask());
+        fire(s);
+        await vi.waitFor(() => expect(recorded()).resolves.toMatchObject({
+          status: 'unknown', evidence: 'fixed-text-transport-timeout', delivery: 'unknown',
+        }), { timeout: 3000 });
+        expect(vi.mocked(mockCallbacks.sendMessage).mock.calls.filter(([, text]) => text === 'Standup in 10 minutes')).toHaveLength(1);
+      });
+
+      it('a tick whose schedule was disabled before the lane ran is skipped with the lane reason, body unattempted', async () => {
+        const s = wireFixed(); // the job was registered while enabled…
+        vi.mocked(mockScheduleManager.get).mockResolvedValue({ ...fixedLedgerTask(), enabled: false }); // …the lane re-reads it disabled
+        fire(s);
+        await vi.waitFor(() => expect(recorded()).resolves.toMatchObject({
+          status: 'skipped', evidence: 'fixed-text-schedule-disabled', delivery: 'not-applicable',
+        }));
+        expect(mockCallbacks.sendMessage).not.toHaveBeenCalled();
+      });
+
+      it('a duplicate tick of a delivered occurrence does not downgrade its completed record', async () => {
+        const s = wireFixed();
+        fire(s);
+        await vi.waitFor(() => expect(recorded()).resolves.toMatchObject({ status: 'completed', evidence: 'fixed-text-accepted' }));
+        fire(s); // same fire instant: the lane finds the occurrence already settled
+        await flushPending();
+        expect(await recorded()).toMatchObject({ status: 'completed', evidence: 'fixed-text-accepted', delivery: 'sent' });
+        expect(vi.mocked(mockCallbacks.sendMessage).mock.calls.filter(([, text]) => text === 'Standup in 10 minutes')).toHaveLength(1);
+      });
     });
 
     it('getOccurrence answers by task ID and an offset-carrying instant; without a ledger it is undefined', async () => {

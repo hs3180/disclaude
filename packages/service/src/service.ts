@@ -19,6 +19,8 @@ import {
   CooldownManager,
   // Issue #4648 residual ⑥: restart-surviving failure streaks
   TaskFailureStore,
+  // Issue #5777: at-most-once fixed-text deliveries across restarts
+  FixedTextDeliveryStore,
   // Issue #5763: occurrence ledger (restart-straddled occurrences)
   OccurrenceStore,
   Config,
@@ -427,6 +429,9 @@ export class DisclaudeService extends EventEmitter {
     const failureDir = path.join(schedulesDir, '.failures');
     this.taskFailureStore = new TaskFailureStore({ dir: failureDir });
 
+    // Issue #5777: fixed-text occurrences are reserved on disk before their
+    // transport call, so a restart or a crash mid-delivery never resends one.
+    const deliveryStore = new FixedTextDeliveryStore({ dir: path.join(schedulesDir, '.outbound') });
     // Issue #5763: occurrence ledger beside the failure streaks. The scheduler
     // records every tick outcome here (executing/skipped/completed/failed/
     // unknown + notice delivery) and reconciles restart-straddled occurrences
@@ -451,6 +456,8 @@ export class DisclaudeService extends EventEmitter {
       cooldownManager: this.cooldownManager,
       // Issue #4648 residual ⑥: persist failure streaks across restarts
       failureStore: this.taskFailureStore,
+      // Issue #5777: at-most-once fixed-text delivery per occurrence
+      deliveryStore,
       // Issue #5763: record tick outcomes and reconcile restart-straddled occurrences
       occurrenceStore: this.occurrenceStore,
       callbacks: schedulerCallbacks,

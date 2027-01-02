@@ -263,6 +263,14 @@ export {
   // Issue #4648 residual ⑥: restart-surviving failure streaks
   TaskFailureStore,
   type TaskFailureStoreOptions,
+  // Issue #5777: at-most-once fixed-text deliveries per occurrence
+  FixedTextDeliveryStore,
+  formatFixedTextOccurrence,
+  type FixedTextDeliveryRecord,
+  type FixedTextDeliveryState,
+  type FixedTextDeliveryStoreOptions,
+  type ReservationResult,
+  type SettledDeliveryState,
   // Issue #5763: occurrence ledger (restart-straddled occurrences)
   OccurrenceStore,
   type OccurrenceStoreOptions,

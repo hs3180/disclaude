@@ -243,6 +243,57 @@ describe('ScheduleFileScanner', () => {
       await expect(scanner.parseFile(`${MOCK_DIR}/invalid/SCHEDULE.md`)).resolves.toBeNull();
     });
 
+    it('should parse a fixed-text schedule (Issue #5777) as neither prompt nor command', async () => {
+      mockReadFile.mockResolvedValue([
+        '---',
+        'name: "Standup reminder"',
+        'cron: "0 9 * * 1-5"',
+        'chatId: "oc_fixed"',
+        'text: "Standup in 10 minutes"',
+        '---',
+        '',
+      ].join('\n'));
+
+      const task = await scanner.parseFile(`${MOCK_DIR}/standup/SCHEDULE.md`);
+
+      expect(task?.text).toBe('Standup in 10 minutes');
+      expect(task?.prompt).toBeUndefined();
+      expect(task?.command).toBeUndefined();
+    });
+
+    it.each([
+      ['a prompt body', makeScheduleContent({ text: 'fixed body' })],
+      ['a command', makeScheduleContent({ text: 'fixed body', command: 'echo nope' }).replace('Execute the daily report task.', '')],
+    ])('should reject a fixed-text schedule that also defines %s (Issue #5777)', async (_case, content) => {
+      const onDiagnostic = vi.fn();
+      scanner = new ScheduleFileScanner({ schedulesDir: MOCK_DIR, onDiagnostic });
+      mockReadFile.mockResolvedValue(content);
+
+      await expect(scanner.parseFile(`${MOCK_DIR}/text-conflict/SCHEDULE.md`)).resolves.toBeNull();
+
+      expect(onDiagnostic).toHaveBeenCalledWith(expect.objectContaining({
+        action: 'report',
+        code: 'prompt-command-conflict',
+        severity: 'error',
+        chatId: 'oc_test123',
+      }));
+    });
+
+    it('should reject an empty fixed-text schedule (Issue #5777)', async () => {
+      const onDiagnostic = vi.fn();
+      scanner = new ScheduleFileScanner({ schedulesDir: MOCK_DIR, onDiagnostic });
+      mockReadFile.mockResolvedValue(makeScheduleContent({ text: '   ' }).replace('Execute the daily report task.', ''));
+
+      await expect(scanner.parseFile(`${MOCK_DIR}/empty-text/SCHEDULE.md`)).resolves.toBeNull();
+
+      expect(onDiagnostic).toHaveBeenCalledWith(expect.objectContaining({
+        action: 'report',
+        code: 'invalid-text',
+        severity: 'error',
+        chatId: 'oc_test123',
+      }));
+    });
+
     it('should parse a valid schedule file (Issue #2526: subdirectory layout)', async () => {
       const content = makeScheduleContent();
       mockReadFile.mockResolvedValue(content);
