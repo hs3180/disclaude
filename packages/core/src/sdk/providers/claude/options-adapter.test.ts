@@ -7,8 +7,11 @@
  */
 
 import { afterEach, describe, it, expect, vi } from 'vitest';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { browserAgentEnv } from '../../../utils/browser-env.js';
-import { adaptOptions, adaptInput } from './options-adapter.js';
+import { Config } from '../../../config/index.js';
+import { adaptOptions, adaptInput, SKILL_LISTING_CHAR_BUDGET } from './options-adapter.js';
 
 vi.mock('../../../config/loader.js', async importOriginal => ({
   ...await importOriginal<typeof import('../../../config/loader.js')>(),
@@ -17,11 +20,18 @@ vi.mock('../../../config/loader.js', async importOriginal => ({
 
 afterEach(() => vi.unstubAllEnvs());
 
+/** Frontmatter `description` of a SKILL.md, quotes stripped (single-line form, same as the registry). */
+function readSkillDescription(skillFile: string): string {
+  const match = fs.readFileSync(skillFile, 'utf8').match(/^description:[ \t]*(.*)$/m);
+  expect(match, `missing description in ${skillFile}`).not.toBeNull();
+  return match![1].trim().replace(/^["']|["']$/g, '');
+}
+
 describe('adaptOptions', () => {
   it('provides Claude native per-command defaults without an execution/Goal budget', () => {
     const env = { OTHER_VAR: 'kept' };
     const result = adaptOptions({ settingSources: [], env });
-    expect(result.env).toMatchObject({ BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '1800000', OTHER_VAR: 'kept' });
+    expect(result.env).toMatchObject({ BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '1800000', SLASH_COMMAND_TOOL_CHAR_BUDGET: SKILL_LISTING_CHAR_BUDGET, OTHER_VAR: 'kept' });
     expect(env).toEqual({ OTHER_VAR: 'kept' });
     expect(result).not.toHaveProperty('maxTurns'); expect(result).not.toHaveProperty('maxBudgetUsd');
   });
@@ -32,6 +42,32 @@ describe('adaptOptions', () => {
   it('uses inherited native timeout values when the caller supplies no environment', () => {
     vi.stubEnv('BASH_DEFAULT_TIMEOUT_MS', '3500'); vi.stubEnv('BASH_MAX_TIMEOUT_MS', '7000');
     expect(adaptOptions({ settingSources: [] }).env).toMatchObject({ BASH_DEFAULT_TIMEOUT_MS: '3500', BASH_MAX_TIMEOUT_MS: '7000' });
+  });
+  it.each(['2500', '', '0'])('preserves an explicit skill listing budget %j (Issue #5783)', value => {
+    const result = adaptOptions({ settingSources: [], env: { SLASH_COMMAND_TOOL_CHAR_BUDGET: value } });
+    expect(result.env).toMatchObject({ SLASH_COMMAND_TOOL_CHAR_BUDGET: value });
+  });
+  it('uses the inherited skill listing budget when the caller supplies no environment (Issue #5783)', () => {
+    vi.stubEnv('SLASH_COMMAND_TOOL_CHAR_BUDGET', '3500');
+    expect(adaptOptions({ settingSources: [] }).env).toMatchObject({ SLASH_COMMAND_TOOL_CHAR_BUDGET: '3500' });
+  });
+  it('keeps every builtin skill description inside the default listing budget (Issue #5783)', () => {
+    // The harness formats the listing as `- <plugin>:<name>: <description>\n`
+    // per skill and drops descriptions from non-bundled skills first once it
+    // outgrows the budget (stock: 8000 chars at a 200k window; the full
+    // listing is ~10.7k). Claude Code's own bundled skills share the budget
+    // (10 skills, ~5.3k chars measured on harness 0.3.263) but are not in
+    // this repo, so reserve room for them. Model-free arithmetic over the
+    // shipped SKILL.md files: a new builtin skill that pushes the listing
+    // past the default budget fails here, so the budget is raised
+    // deliberately rather than silently.
+    const HARNESS_BUNDLED_SKILLS_RESERVE = 6000;
+    const skillsDir = path.join(Config.getBuiltinsDir(), 'skills');
+    const listing = fs.readdirSync(skillsDir, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => `- disclaude-builtins:${entry.name}: ${readSkillDescription(path.join(skillsDir, entry.name, 'SKILL.md'))}\n`)
+      .join('');
+    expect(listing.length + HARNESS_BUNDLED_SKILLS_RESERVE).toBeLessThanOrEqual(Number(SKILL_LISTING_CHAR_BUDGET));
   });
   it('should return empty options for minimal input', () => {
     const result = adaptOptions({
@@ -128,7 +164,7 @@ describe('adaptOptions', () => {
       BU_CDP_WS: 'ws://stale.invalid', PATH: '/ipc/bin:/usr/bin',
     };
     const result = adaptOptions({ settingSources: [], env });
-    expect(result.env).toEqual({ ...browserAgentEnv(env), BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '1800000' });
+    expect(result.env).toEqual({ ...browserAgentEnv(env), BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '1800000', SLASH_COMMAND_TOOL_CHAR_BUDGET: SKILL_LISTING_CHAR_BUDGET });
     expect(result.env).not.toHaveProperty('BU_CDP_URL');
     expect(result.env).not.toHaveProperty('BU_CDP_WS');
   });
@@ -146,7 +182,7 @@ describe('adaptOptions', () => {
 
     expect(result.apiKey).toBe('sk-123');
     expect(result.apiBaseUrl).toBe('https://api.example.com');
-    expect(result.env).toEqual({ ...browserAgentEnv(env), BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '1800000' });
+    expect(result.env).toEqual({ ...browserAgentEnv(env), BASH_DEFAULT_TIMEOUT_MS: '600000', BASH_MAX_TIMEOUT_MS: '1800000', SLASH_COMMAND_TOOL_CHAR_BUDGET: SKILL_LISTING_CHAR_BUDGET });
   });
 
   it('should pass through env without extracting when no API key', () => {
