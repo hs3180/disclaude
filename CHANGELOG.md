@@ -7,6 +7,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.39] - 2027-01-02
+
+### Added
+
+- `disclaude history query` exposes attachment message types and file keys
+  and can backfill messages the local log never saw (#5771; #5774). Every
+  non-text entry now carries an optional `messageType` and
+  `attachments[{type, fileKey?, fileName?, localPath?}]`, recovered from the
+  Feishu inbound log line, which now records `name=<…> key=<…>` next to the
+  received placeholder (older lines still parse); plain-text entries gain no
+  key. `--backfill` (CLI) and `GET /api/history/query?backfill=1` (HTTP) list
+  the chat's messages for the last `days` UTC days through `lark-cli`
+  (`GET /open-apis/im/v1/messages --as bot`, newest first, up to 20 pages of
+  50) and merge the ones missing locally, marked `backfilled: true` and
+  deduplicated by `messageId`; `--limit` applies after the merge and the
+  result reports `backfilledMessages`. Without `--backfill` the query stays
+  local, read-only and makes no network request. Backfill never writes day
+  files and never downloads attachments: a backfilled attachment has `fileKey`
+  but no `localPath`. Missing `lark-cli --as bot` credentials, non-JSON output
+  or an API error fail explicitly instead of returning an empty list. The
+  `lark-cli` response shape follows the open-platform documentation and the
+  command recorded in the issue; it has not been validated against a live
+  sample.
+
+### Fixed
+
+- `channel-cli send_text` reports a machine-readable `deliveryStatus`
+  (`sent` | `not_sent` | `unknown`) in its one-line JSON result (#5782;
+  #5787). A failure whose request may have reached the service — an
+  unparseable 2xx/5xx/408 body, a transport timeout, a connection reset or a
+  bare `fetch failed`, or a channel layer that reports
+  `delivery-outcome-unknown` — is `unknown`, and the hint then reads
+  "Delivery status unknown: the request was sent but no verifiable receipt
+  came back. Confirm whether the message was actually delivered before
+  retrying; do not resend blindly." Only failures proven to precede acceptance
+  (availability probe failure, 3xx/4xx rejection other than 408, an explicit
+  `success:false`, ECONNREFUSED/ENOTFOUND/connect timeout) are `not_sent`.
+  `ok`, the exit code, the error prefixes and the diagnostics are unchanged;
+  `send_card`, `send_interactive` and `send_file` do not carry the field.
+- WeChat: attachments and final notifications that the platform refuses are
+  recorded in a pending-delivery ledger and redelivered once when the same
+  peer sends a new inbound message (#5788; #5818). `WeChatPendingDeliveryStore`
+  writes an owner-only atomic JSON file (`<stateDir>/pending-delivery.json`)
+  binding peer, path, SHA-256, bytes, kind, classification
+  (`platform_rejected` = -2 | `send_failed` | `unknown`), apiCode,
+  diagnosticId, taskId, attempts and a progress summary (status `pending |
+  delivered | exhausted | stale`); a repeated refusal of the same artifact
+  refreshes rather than duplicates, the ledger is capped at 200 terminal
+  entries and never prunes pending ones. On a new inbound message from the
+  same peer each pending entry is resent at most once — attempts are persisted
+  before sending, so a restart does not resend — and only if the artifact still
+  exists with the same hash, otherwise it is marked `stale`. Success sends a
+  receipt plus one merged summary (`buildPendingDeliverySummary`: the
+  redelivered file name, the count of earlier progress updates that could not
+  be delivered, and the last line) instead of replaying each old progress
+  message; any failure or unknown outcome becomes `exhausted` with no
+  automatic retry; an expired login neither records nor resends.
+  `GET /api/pending-deliveries?channelId=<id>[&peer=<p>]` lists the ledger
+  (404 `channel_unsupported` for a channel without one, 200 `[]` for an empty
+  one; it never triggers a resend). `getCapabilities()` publishes
+  `maxAttachmentBytes` = 20 MiB; an oversized file fails locally with a
+  structured `attachment_too_large` error and REST `send-file` maps it to 413
+  instead of 500. The REST `send-file` path carries no run id, so an entry
+  created from it without a refused progress update in the same turn has an
+  empty `taskId`.
+- Browser runtime: on macOS the runtime manifest leaves `/tmp` for
+  `~/.local/share/disclaude/run/dcb-<id>/` when `XDG_RUNTIME_DIR` is unset
+  (#5805; #5819). `browserRuntimeRoot(env, platform)` is the single entry
+  point: an absolute `XDG_RUNTIME_DIR` is honoured as before, darwin without
+  it falls back to the private directory (created 0700), other platforms keep
+  `/tmp`; the `dcb-<id>` identity hash (uid + config path) is unchanged, so
+  the same configuration moves with its identity. The old `/tmp/dcb-<id>/`
+  location is neither migrated nor written anymore; leftover manifests go
+  through the existing stale-owner diagnosis (restart) and are reclaimed by
+  the system tmp cleaner. Switching to the new root needs one service
+  restart; sessions started before the upgrade keep pointing at the old
+  manifest until they restart. The identity directory
+  (`/tmp/disclaude-browser-<uid>/<identity>/`, Unix socket) stays in `/tmp`
+  for path-length reasons, and its `command.lock` is now checked by inode:
+  `interrupted.json` records `commandLockInode`, `driftedCommandHolder()`
+  reports a live holder whose lock object differs from the current path's
+  inode, `browserStatus` returns `busy` in that case, and a new invocation or
+  `--reload` fails immediately with "Another browser-use invocation (pid N)
+  still holds the browser command lock" instead of running concurrently. A
+  holder that died or whose PID was reused falls back to the ordinary
+  interrupted result (`--reload` recovers); markers written by older versions
+  without the inode field behave as before.
+- Logging: the per-message `SDK message received` lines of
+  `ClaudeSDKProvider` (assistant `elapsedMs`, system `systemSubtype`) are now
+  `debug` instead of `info`, and rotated service-log files are retained by age
+  as well as by count (#5802; #5820). The TTFT line and every other event keep
+  their level. New `applyRotationRetention(logDir, { keepDays, limit, now?,
+  activeFile? })` matches only `disclaude-combined.<n>.log`, judges age by
+  mtime, never drops a file younger than `LOG_ROTATE_KEEP_DAYS` days for the
+  count, and removes older ones oldest-first down to `limit`;
+  `resolveRotateKeepDays()` reads env `LOG_ROTATE_KEEP_DAYS` (default 2; `0`
+  or negative restores the plain count rule; an unparsable value falls back to
+  the default). pino-roll's own count-based deletion is disabled
+  (`limit.count = MAX_SAFE_INTEGER`, kept only for its `cleanup-complete`
+  event); the scan runs at startup — pino-roll only counted files the current
+  process created, so files left by earlier runs were never cleaned — and
+  after each rotation with the active file excluded. A failed directory read
+  logs a warning and does not fail logger initialisation. Under heavy volume
+  the disk bound becomes `max(LOG_ROTATE_LIMIT × LOG_ROTATE_SIZE,
+  LOG_ROTATE_KEEP_DAYS × daily volume)` (about 1.3 GB at the issue's
+  ~670 MB/day with the default); lower `LOG_ROTATE_KEEP_DAYS` if disk matters
+  more than that window. `docker-compose.yml` passes `${LOG_ROTATE_KEEP_DAYS:-2}`
+  through and `docs/logging.md` documents the key.
+
 ## [0.6.38] - 2027-01-01
 
 ### Added

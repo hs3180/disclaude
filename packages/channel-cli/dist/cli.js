@@ -55,12 +55,20 @@ function emitOk(payload) {
         writeResult(`${JSON.stringify({ ok: true, ...payload })}\n`);
     }
 }
-function emitFail(command, error, hint, diagnostic) {
+/** Issue #5782: hint for a send whose delivery outcome is unknown — never retry blindly. */
+const UNKNOWN_DELIVERY_HINT = 'Delivery status unknown: the request was sent but no verifiable receipt came back. Confirm whether the message was actually delivered before retrying; do not resend blindly.';
+function emitFail(command, error, hint, diagnostic, deliveryStatus) {
     if (emitted) {
         return;
     }
     emitted = true;
     const result = { ok: false, command, error };
+    // #5782: machine-readable delivery conclusion beside the unchanged ok / exit
+    // code / error contract, so an agent can tell "proven not sent" (safe to
+    // retry) from "no verifiable receipt" (verify first).
+    if (deliveryStatus) {
+        result.deliveryStatus = deliveryStatus;
+    }
     if (hint) {
         result.hint = hint;
     }
@@ -573,11 +581,14 @@ async function execute(command, args, chatId, baseUrl) {
         return 1;
     }
     if (result.success) {
-        emitOk({ command, chatId, result: result.message || 'sent', durationMs: 0, ...(result.actionId ? { actionId: result.actionId } : {}), ...(result.questionId ? { questionId: result.questionId } : {}), ...(result.task ? { task: result.task } : {}), ...(decodedPreview ? { decodedPreview } : {}) });
+        emitOk({ command, chatId, result: result.message || 'sent', durationMs: 0, ...(result.actionId ? { actionId: result.actionId } : {}), ...(result.questionId ? { questionId: result.questionId } : {}), ...(result.task ? { task: result.task } : {}), ...(decodedPreview ? { decodedPreview } : {}), ...(result.deliveryStatus ? { deliveryStatus: result.deliveryStatus } : {}) });
         return 0;
     }
     const resultError = result.error || result.message || `${command} returned without success`;
-    emitFail(command, resultError, await failureHint(baseUrl, resultError), result.diagnostic);
+    // Issue #5782: an unknown delivery outcome outranks the generic REST hints —
+    // the operator must confirm the actual delivery before any retry.
+    const unknownDelivery = result.deliveryStatus === 'unknown';
+    emitFail(command, resultError, unknownDelivery ? UNKNOWN_DELIVERY_HINT : await failureHint(baseUrl, resultError), result.diagnostic, result.deliveryStatus);
     return 1;
 }
 export async function run(argv) {

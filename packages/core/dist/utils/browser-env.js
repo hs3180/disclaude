@@ -2,15 +2,35 @@ import { createHash } from 'node:crypto';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { devNull, homedir } from 'node:os';
 import { withoutChannelCredentials } from '../config/channel-credentials.js';
+/**
+ * Root of the private runtime manifest (runtime.json, bin/browser-use,
+ * service.lock). macOS launchd sets no XDG_RUNTIME_DIR, so /tmp was the only
+ * fallback there and tmp cleaners removed the launcher and manifest while the
+ * service kept running (#5805 request 3). On darwin without an XDG root the
+ * manifest moves to a stable per-user directory; it is created private (0700)
+ * by the service. Nothing migrates the former /tmp location: it is never
+ * written again, a manifest left there fails the existing stale-owner
+ * diagnosis (owner pid no longer running → restart), and the tmp cleaner
+ * reclaims it. The per-browser identity directory (Unix sockets) stays under
+ * /tmp for the path-length limit. Other platforms are unchanged.
+ */
+export function browserRuntimeRoot(env = process.env, platform = process.platform) {
+    if (env.XDG_RUNTIME_DIR && isAbsolute(env.XDG_RUNTIME_DIR)) {
+        return env.XDG_RUNTIME_DIR;
+    }
+    if (platform === 'darwin') {
+        return join(env.HOME || homedir(), '.local', 'share', 'disclaude', 'run');
+    }
+    return '/tmp';
+}
 /** Private service manifest, not a user-configurable IPC endpoint. */
-export function resolveBrowserRuntimePath(env = process.env) {
+export function resolveBrowserRuntimePath(env = process.env, platform = process.platform) {
     const config = env.DISCLAUDE_CONFIG_PATH
         ? resolve(env.DISCLAUDE_CONFIG_PATH)
         : join(env.HOME || homedir(), '.disclaude', 'disclaude.config.yaml');
     const uid = process.getuid?.() ?? env.USER ?? 'user';
     const id = createHash('sha256').update(`${uid}\0${config}`).digest('hex').slice(0, 16);
-    const root = env.XDG_RUNTIME_DIR && isAbsolute(env.XDG_RUNTIME_DIR) ? env.XDG_RUNTIME_DIR : '/tmp';
-    return join(root, `dcb-${id}`, 'runtime.json');
+    return join(browserRuntimeRoot(env, platform), `dcb-${id}`, 'runtime.json');
 }
 /** Variables the channel CLI reads to reach and authenticate against this service. */
 export const CHANNEL_API_ENV_KEYS = ['DISCLAUDE_API_BASE_URL', 'DISCLAUDE_API_TOKEN'];

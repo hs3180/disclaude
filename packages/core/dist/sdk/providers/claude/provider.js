@@ -418,20 +418,24 @@ export class ClaudeSDKProvider {
                         latestUsage = { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, costUsd };
                         adapted.metadata = { ...adapted.metadata, automaticReplayBlocked: 'whole-query-replay-disabled' };
                     }
-                    // Issue #3003: log TTFT and per-message elapsed
+                    // Issue #3003: log TTFT and per-message elapsed.
+                    // Per-message lines are debug (#5802): at info they made up 99.6% of a
+                    // self-hosted deployment's log and rolled a 50MB file every ~1.8h,
+                    // erasing the previous day's evidence. TTFT and every other event keep
+                    // their level; base-agent/chat-agent already log per-message at debug.
                     if (!firstMessageMs) {
                         firstMessageMs = now;
                         logger.info({ messageCount, messageType: message.type, ttftMs: now - queryStartMs }, 'SDK first message received (TTFT)');
                     }
                     else if (message.type === 'assistant') {
                         // Log timing for significant messages (not every system message)
-                        logger.info({ messageCount, messageType: message.type, elapsedMs: now - queryStartMs }, 'SDK message received');
+                        logger.debug({ messageCount, messageType: message.type, elapsedMs: now - queryStartMs }, 'SDK message received');
                     }
                     else {
                         // D1:system 消息记录其 subtype,让刷屏的内部协调消息可诊断。
                         // 仅对 system 类型附带 systemSubtype,避免在 tool_progress / result 等
                         // 非 system 消息上留下恒为 undefined 的字段。
-                        logger.info({
+                        logger.debug({
                             messageCount,
                             messageType: message.type,
                             ...(message.type === 'system' && { systemSubtype: adapted.metadata?.systemSubtype }),

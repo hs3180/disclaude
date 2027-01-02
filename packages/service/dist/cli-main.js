@@ -193,6 +193,13 @@ export function parseArgs(args) {
                 options.historyQuery.format = value;
             }
         }
+        else if (options.command === 'history' &&
+            options.historyQuery !== undefined &&
+            arg === '--backfill') {
+            // Issue #5771: merge messages the channel lists for the window that are
+            // missing locally (sent before the bot joined / while it was down).
+            options.historyQuery.backfill = true;
+        }
         else if (arg === '--config' || arg === '-c') {
             const value = args[i + 1];
             if (value && !value.startsWith('-')) {
@@ -337,7 +344,7 @@ async function readStdinPayload() {
  */
 async function runHistoryCommand(options) {
     if (!options.historyQuery) {
-        console.error('Usage: disclaude history query --chat <chatId> [--days N] [--limit N] [--format json|text]');
+        console.error('Usage: disclaude history query --chat <chatId> [--days N] [--limit N] [--backfill] [--format json|text]');
         process.exit(1);
     }
     if (options.configPath) {
@@ -357,6 +364,7 @@ async function runHistoryCommand(options) {
         chatId: query.chatId,
         days: query.days,
         limit: query.limit,
+        ...(query.backfill ? { backfill: true } : {}),
     });
     if (query.format === 'text') {
         for (const day of result.days) {
@@ -957,6 +965,13 @@ export async function main() {
             // Issue #4279: wire REST /api/upload-file to the channel's uploadFile
             // capability (REST parity with the REST API method).
             httpApiServer.setUploadFileHandler((chatId, filePath, threadId) => service.uploadFile(chatId, filePath, threadId));
+            // Issue #5788 ②: wire GET /api/pending-deliveries to whichever channel
+            // keeps a "completed, pending delivery" ledger (today: WeChat). A channel
+            // without one answers `undefined` → 404, never "nothing pending".
+            httpApiServer.setPendingDeliveriesProvider((channelId, peer) => {
+                const channel = service.getChannel(channelId);
+                return channel?.listPendingDeliveries ? channel.listPendingDeliveries(peer) : undefined;
+            });
             // Issue #4279: wire REST /api/send-message to the channel's sendMessage
             // capability (REST parity with the REST API method).
             httpApiServer.setSendMessageHandler((chatId, text, threadId, mentions) => service.sendMessage(chatId, text, threadId, mentions));

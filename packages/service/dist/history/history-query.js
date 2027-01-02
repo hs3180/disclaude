@@ -16,8 +16,51 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { Config, MESSAGE_LOGGING } from "../../../core/dist/index.js";
+import { createLarkCliBackfillSource, mergeBackfilledDays } from './history-backfill.js';
 const DATE_DIR_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const ENTRY_PATTERN = /^(👤|🤖) \[([^\]]*)\] \(([^)]*)\)\n/;
+/**
+ * MessageLogger placeholder for non-text messages: `[<type> received] name=<n> key=<k> → <path>`.
+ * `name=`/`key=` were added by #5771; the pre-#5771 form is `[<type> received] → <path>`
+ * (or no path when the download failed), so every field after the type is optional.
+ */
+const RECEIVED_PATTERN = /^\[([a-z_]+) received\](.*)$/;
+const RECEIVED_FIELD_PATTERN = / (name|key)=<([^>]*)>/g;
+const RECEIVED_PATH_PATTERN = / → (.+)$/;
+/** Placeholders `extractMessageText` / `extractFullCardContent` leave for cards and shared contacts. */
+const TYPE_PLACEHOLDER_PATTERNS = [
+    [/^\[Interactive Card\]/, 'interactive'],
+    [/^\[分享的群名片/, 'share_chat'],
+    [/^\[分享的联系人名片/, 'share_user'],
+];
+/**
+ * Recover `messageType` and `attachments` from a logged entry's content (Issue #5771).
+ * Returns undefined for plain text so the pre-#5771 output shape is unchanged;
+ * `post` text is logged flattened and cannot be told apart from `text`.
+ */
+function parseLoggedNonText(content) {
+    const received = RECEIVED_PATTERN.exec(content);
+    if (!received) {
+        const placeholder = TYPE_PLACEHOLDER_PATTERNS.find(([pattern]) => pattern.test(content));
+        return placeholder ? { messageType: placeholder[1] } : undefined;
+    }
+    const [, type, rest] = received;
+    const fields = {};
+    for (const [, name, value] of rest.matchAll(RECEIVED_FIELD_PATTERN)) {
+        fields[name] = value;
+    }
+    const pathMatch = RECEIVED_PATH_PATTERN.exec(rest);
+    const localPath = pathMatch ? pathMatch[1] : undefined;
+    return {
+        messageType: type,
+        attachments: [{
+                type,
+                ...(fields.key ? { fileKey: fields.key } : {}),
+                ...(fields.name ? { fileName: fields.name } : {}),
+                ...(localPath ? { localPath } : {}),
+            }],
+    };
+}
 function parseDayLog(raw) {
     const messages = [];
     const blocks = raw.split('\n\n---\n\n');
@@ -29,11 +72,13 @@ function parseDayLog(raw) {
         if (!match) {
             continue;
         } // Unrecognized lines are preserved by reading the file directly.
+        const content = block.slice(match[0].length).replace(/\n+$/, '');
         messages.push({
             direction: match[1] === '👤' ? 'incoming' : 'outgoing',
             timestamp: match[2],
             messageId: match[3],
-            content: block.slice(match[0].length).replace(/\n+$/, ''),
+            content,
+            ...parseLoggedNonText(content),
         });
     }
     return messages;
@@ -46,6 +91,10 @@ function parseDayLog(raw) {
  * older ones are dropped with `truncatedByLimit: true` — the day files remain
  * on disk and each day entry still reports its path for direct reads.
  * A chat without local history resolves to an empty result, not an error.
+ *
+ * With `backfill` (Issue #5771) the channel is asked for the same window —
+ * the last `days` UTC calendar dates, matching MessageLogger's day directories —
+ * and messages missing locally are merged in before `limit` is applied.
  */
 export async function queryChatHistory(options) {
     const chatId = options.chatId?.trim();
@@ -73,6 +122,19 @@ export async function queryChatHistory(options) {
             continue;
         }
         days.push({ date, path: logPath, messages });
+    }
+    let backfilledMessages;
+    if (options.backfill) {
+        const source = options.backfill === true ? createLarkCliBackfillSource() : options.backfill;
+        const now = new Date();
+        const endTime = now.getTime();
+        const startTime = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) - (maxDays - 1) * 86_400_000;
+        const items = await source.listMessages(chatId, { startTime, endTime });
+        const localCount = days.reduce((sum, day) => sum + day.messages.length, 0);
+        const merged = mergeBackfilledDays(days, items, { startTime, endTime });
+        backfilledMessages = merged.reduce((sum, day) => sum + day.messages.length, 0) - localCount;
+        days.length = 0;
+        days.push(...merged);
     }
     let truncatedByLimit = false;
     if (limit !== undefined) {
@@ -102,5 +164,6 @@ export async function queryChatHistory(options) {
         days,
         totalMessages: days.reduce((sum, day) => sum + day.messages.length, 0),
         truncatedByLimit,
+        ...(backfilledMessages !== undefined ? { backfilledMessages } : {}),
     };
 }

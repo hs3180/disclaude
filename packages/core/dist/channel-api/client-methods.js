@@ -1,6 +1,6 @@
 /** Typed Channel API helpers with consistent error classification. Each helper delegates to the HTTP client request method. */
 import { createLogger } from '../utils/logger.js';
-import { ChannelApiRequestError } from './client.js';
+import { ChannelApiDeliveryUnknownError, ChannelApiRequestError } from './client.js';
 const logger = createLogger('ChannelApiClient');
 /**
  * Classify an error into an REST API error type based on its message prefix.
@@ -16,20 +16,30 @@ function classifyError(error) {
     }
     // #5616: keep structured diagnostics from the failure body instead of flattening to a string.
     const failure = error instanceof ChannelApiRequestError ? error.failure : undefined;
-    return { err, errorType, ...(failure ? { failure } : {}) };
+    // Issue #5782: `unknown` only when the request got no verifiable receipt
+    // (see ChannelApiDeliveryUnknownError) or the channel layer itself reports
+    // the outcome as unknown; every other failure is proven not sent.
+    const channelOutcomeUnknown = failure?.diagnostics?.errorKind === 'delivery-outcome-unknown';
+    const deliveryStatus = error instanceof ChannelApiDeliveryUnknownError || channelOutcomeUnknown ? 'unknown' : 'not_sent';
+    return { err, errorType, deliveryStatus, ...(failure ? { failure } : {}) };
 }
 /**
  * Send a text message via REST API.
  * Issue #1088: Return detailed error information for better troubleshooting.
+ * Issue #5782: failures carry `deliveryStatus` — `not_sent` (proven not
+ * delivered or explicitly rejected) or `unknown` (no verifiable receipt;
+ * confirm the actual delivery before retrying).
  */
 export async function sendMessage(client, chatId, text, threadId, mentions) {
     try {
         return await client.request('sendMessage', { chatId, text, threadId, mentions });
     }
     catch (error) {
-        const { err, errorType, failure } = classifyError(error);
+        const { err, errorType, failure, deliveryStatus } = classifyError(error);
         logger.error({ err: error, chatId }, 'sendMessage failed');
-        return { success: false, error: err.message, errorType, ...(failure ? { failure } : {}) };
+        // Issue #5782: carry the delivery conclusion so callers can tell "proven
+        // not sent" (safe to retry) from "no verifiable receipt" (verify first).
+        return { success: false, error: err.message, errorType, deliveryStatus, ...(failure ? { failure } : {}) };
     }
 }
 /**

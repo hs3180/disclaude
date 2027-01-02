@@ -17,6 +17,7 @@ export { setMessageSentCallback, getMessageSentCallback };
  * Send text message via REST API to DisclaudeService's LarkClientService.
  * Issue #1035: Routes Feishu API calls through unified client.
  * Issue #1088: Improved error handling with detailed error information.
+ * Issue #5782: results carry the machine-readable delivery conclusion.
  */
 async function sendMessageViaChannelApi(chatId, text, threadId, mentions) {
     const apiClient = getChannelApiClient();
@@ -50,6 +51,8 @@ export async function send_text(params) {
             return {
                 success: false,
                 error: errorMsg,
+                // Issue #5782: the probe failed before any send — nothing was delivered.
+                deliveryStatus: 'not_sent',
                 // Issue #4576: actionable fallback — +messages-send loses thread
                 // attribution in topic groups; +messages-reply preserves it.
                 message: `❌ REST API 服务不可用。请检查 disclaude service 服务是否正在运行。${buildChannelApiFallbackHint(parentMessageId)}`,
@@ -64,6 +67,11 @@ export async function send_text(params) {
                 success: false,
                 error: result.error ?? 'Failed to send message via REST API',
                 message: errorMsg,
+                // Issue #5782: 'not_sent' (proven not delivered / explicitly rejected)
+                // or 'unknown' (no verifiable receipt — verify before retrying). A
+                // facade result without a conclusion is an explicit `success:false`
+                // from the service, i.e. not sent.
+                deliveryStatus: result.deliveryStatus ?? 'not_sent',
                 // #5616: safe structured diagnostics (endpoint/ret/errmsg/errorKind +
                 // both diagnostic IDs) so the CLI JSON need not be string-parsed.
                 ...(result.failure ? { diagnostic: result.failure } : {}),
@@ -82,6 +90,8 @@ export async function send_text(params) {
         return {
             success: true,
             message: `✅ Text message sent ${delivery.suffix}`,
+            // Issue #5782: the service reported the platform accepted the message.
+            deliveryStatus: 'sent',
             deliveryPosition: delivery.deliveryPosition,
             ...(delivery.threadId ? { parentMessageId: delivery.threadId } : {}),
             ...(result.messageId ? { messageId: result.messageId } : {}),

@@ -38,6 +38,7 @@ import { addCompletionReaction } from './completion-reaction.js';
 import { bindVerifiedInputContext } from './input-provenance.js';
 import { admitVerifiedTurn, releaseVerifiedTurn } from './verified-turn.js';
 import { compactNarrationPayloads } from './narration-compaction.js';
+import { runWithDeliveryTaskId } from './delivery-task-context.js';
 import { BaseAgent, MessageBuilder, MessageChannel, RestartManager, ConversationOrchestrator, EmptyTurnRetryPolicy, getErrorStderr, isStartupFailure, tagErrorCategory, sanitizeDiagnosticText, isEgressConnectivityFailure, StreamingReplyDriver, REACTIONS, TurnSupersededError, LiveInputRejectedError, } from "../../../core/dist/index.js";
 import { getDebugGroupService } from '../services/debug-group-service.js';
 import { HistoryManager } from './history-manager.js';
@@ -2344,7 +2345,9 @@ export class ChatAgent extends BaseAgent {
             this.sendCircuitProbeInFlight = true;
         }
         try {
-            const sentMessageId = await this.callbacks.sendMessage(chatId, content, threadRoot);
+            // #5788: name the run that owes the peer this message, so a channel can
+            // bind a refused attachment's pending-delivery record to the task.
+            const sentMessageId = await runWithDeliveryTaskId(context.runId, () => this.callbacks.sendMessage(chatId, content, threadRoot));
             const messageId = typeof sentMessageId === 'string' ? sentMessageId : undefined;
             receipt?.(messageId);
             if (circuitEpoch === this.sendCircuitEpoch) {

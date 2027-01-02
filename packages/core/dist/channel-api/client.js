@@ -61,6 +61,37 @@ export class ChannelApiRequestError extends Error {
         this.failure = failure;
     }
 }
+/**
+ * A request whose delivery outcome cannot be verified (Issue #5782): the
+ * request left the client but no usable receipt came back — an unparseable
+ * response body, a timeout, or a transport failure that cannot prove the
+ * request was never accepted. The message keeps the `CHANNEL_API_*` prefix
+ * contract byte-for-byte, so prefix-based classification is unchanged; the
+ * class only carries the delivery conclusion for callers that must not
+ * blindly retry.
+ */
+export class ChannelApiDeliveryUnknownError extends Error {
+    /** Machine-readable conclusion: the delivery may or may not have happened. */
+    deliveryStatus = 'unknown';
+    constructor(message) {
+        super(message);
+        this.name = 'ChannelApiDeliveryUnknownError';
+    }
+}
+/**
+ * Transport failure codes that prove the request never reached the service
+ * (connection refused, DNS failure, connect timeout, unreachable network).
+ * Any other transport failure — a socket reset, a truncated response, a bare
+ * `fetch failed` — may have happened after the request was sent (Issue #5782).
+ */
+const TRANSPORT_NEVER_REACHED_CODES = new Set([
+    'ECONNREFUSED',
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'EHOSTUNREACH',
+    'ENETUNREACH',
+    'UND_ERR_CONNECT_TIMEOUT',
+]);
 /** Default success: HTTP ok AND the REST `{ ok: true }` envelope. */
 const defaultSuccess = (json, res) => res.ok && json.ok === true;
 /**
@@ -151,14 +182,25 @@ export class ChannelApiClient {
             const isTimeout = err instanceof Error &&
                 (err.name === 'TimeoutError' || err.name === 'AbortError');
             const code = isTimeout ? 'CHANNEL_API_TIMEOUT' : 'CHANNEL_API_NOT_AVAILABLE';
-            throw new Error(`${code}: REST ${type} (${msg})`);
+            const message = `${code}: REST ${type} (${msg})`;
+            // Issue #5782: a timeout, or a transport failure that cannot prove the
+            // request never reached the service, leaves the delivery outcome unknown.
+            const causeCode = err?.cause?.code;
+            const neverReached = !isTimeout && typeof causeCode === 'string' && TRANSPORT_NEVER_REACHED_CODES.has(causeCode);
+            throw neverReached ? new Error(message) : new ChannelApiDeliveryUnknownError(message);
         }
         let json;
         try {
             json = (await res.json());
         }
         catch {
-            throw new Error(`CHANNEL_API_REQUEST_FAILED: REST ${type} (invalid JSON response, status ${res.status})`);
+            const message = `CHANNEL_API_REQUEST_FAILED: REST ${type} (invalid JSON response, status ${res.status})`;
+            // Issue #5782: a 2xx/5xx body that is not JSON means the request was
+            // accepted by the transport but its receipt is unusable — the service
+            // may already have delivered. 3xx/4xx (except 408) are rejections
+            // issued before any delivery, so they stay plain failures.
+            const rejectedBeforeDelivery = res.status >= 300 && res.status < 500 && res.status !== 408;
+            throw rejectedBeforeDelivery ? new Error(message) : new ChannelApiDeliveryUnknownError(message);
         }
         if (!(route.success ?? defaultSuccess)(json, res)) {
             const msg = json.message ?? `${type} failed (HTTP ${res.status})`;

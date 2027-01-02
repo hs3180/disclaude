@@ -1,5 +1,6 @@
 export function hasChromiumCdpConfiguration(env?: NodeJS.ProcessEnv): boolean;
 export function processExists(pid: any): boolean;
+export function driftedCommandHolder(directory: any, fd: any): any;
 export function resolveCdpEndpoint(env: any): string;
 export function resolveCdpConfiguration(env: any): {
     endpoint: string;

@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveBrowserRuntimePath } from "../../../core/dist/utils/browser-env.js";
 import { openCommandLock, tryCommandLock, waitCommandLock } from './command-lock.mjs';
-import { processExists, readBrowserRuntime, refreshBrowserRuntimeConnection } from './service.mjs';
+import { driftedCommandHolder, processExists, readBrowserRuntime, refreshBrowserRuntimeConnection } from './service.mjs';
 import { observeBrowser } from './observer.mjs';
 import { browserDiagnostic } from './diagnostics.mjs';
 import { randomUUID } from 'node:crypto';
@@ -74,6 +74,13 @@ export async function main(args = process.argv.slice(2), env = process.env) {
         if (interrupted)
             throw new Error('Browser command cancelled before execution');
         const reload = args.length === 1 && args[0] === '--reload';
+        // #5805 request 5: a tmp cleaner may have replaced the command.lock object
+        // the running invocation still holds; this fresh path lock then proves
+        // nothing. The holder's marker keeps the identity fenced until it ends.
+        const holder = existsSync(marker) ? driftedCommandHolder(runtime.directory, fd) : null;
+        if (holder) {
+            throw new Error(`Another browser-use invocation (pid ${holder.pid}) still holds the browser command lock; wait for it to finish${reload ? ' and retry --reload' : ''}`);
+        }
         if (existsSync(marker) && !reload) {
             throw new Error('Previous browser-use invocation did not finish cleanly; its outcome may be unknown. Inspect the result, then run browser-use --reload to stop the shared daemon before continuing. Do not automatically replay the failed operation.');
         }
@@ -122,7 +129,11 @@ export async function main(args = process.argv.slice(2), env = process.env) {
         }
         const guard = join(active.directory, 'interrupted.json');
         // An outcome guard, not a PID lock. A killed wrapper leaves it behind.
-        writeFileSync(guard, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), daemonPid }), { mode: 0o600 });
+        // The inode is the command.lock object this invocation actually holds for
+        // the active identity (the refreshed one after a migration), so a later
+        // status or --reload can tell a drifted path lock from a finished command.
+        writeFileSync(guard, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), daemonPid,
+            commandLockInode: fstatSync(secondary ?? fd).ino }), { mode: 0o600 });
         const cliEnv = { ...env };
         for (const key of Object.keys(cliEnv)) {
             if (key.startsWith('BU_CDP_') || key.startsWith('BH_') || ['BU_NAME', 'BU_AUTOSPAWN'].includes(key))

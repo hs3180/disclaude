@@ -15,6 +15,7 @@
  */
 import { createControlCommand, createLogger as coreCreateLogger, } from "../../../core/dist/index.js";
 import { getIncomingInputSource } from '../agents/input-provenance.js';
+import { currentDeliveryTaskId } from '../agents/delivery-task-context.js';
 const routingLogger = coreCreateLogger('ChannelMessageRouter');
 /** Convert a timestamp (seconds or milliseconds) to ISO string, falling back to now. */
 function toISOStringSafe(ts) {
@@ -57,12 +58,16 @@ export function createChannelCallbacksFactory(channel, logger, options) {
             addReaction: channel.addReaction.bind(channel),
         } : {}),
         sendMessage: async (chatId, text, parentMessageId) => {
+            // #5788: inside a delivery scope the message names its task, so a channel
+            // can bind a refused attachment's pending-delivery record to the run.
+            const taskId = currentDeliveryTaskId();
             return await channel.sendMessage({
                 chatId,
                 type: 'text',
                 text,
                 threadId: parentMessageId,
                 ...(threadRootId ? { threadRootId } : {}),
+                ...(taskId ? { taskId } : {}),
             });
         },
         sendCard: async (chatId, card, description, parentMessageId) => {

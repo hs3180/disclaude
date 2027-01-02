@@ -49,6 +49,28 @@ function legacyOwnerIsLive(runtime, path) {
     return statSync(path).mtimeMs >= started;
 }
 function ownerLockPath(path) { return join(dirname(path), 'service.lock'); }
+function outcomeMarkerPath(directory) { return join(directory, 'interrupted.json'); }
+// #5805 request 5: the identity directory's command.lock lives under /tmp,
+// so a tmp cleaner can replace the object a running invocation still holds its
+// kernel lock on. The path lock then opens a fresh, unlocked object and no
+// longer proves the command finished. Every invocation records the inode it
+// actually holds in interrupted.json; on drift the #5474 boundary applies: a
+// live holder (PID/lstart/mtime evidence) keeps the identity busy, only a dead
+// or PID-reused holder leaves the marker as a plain interrupted outcome for
+// --reload to recover. Returns the live holder's marker, or null.
+export function driftedCommandHolder(directory, fd) {
+    const markerPath = outcomeMarkerPath(directory);
+    let marker;
+    try {
+        marker = JSON.parse(readFileSync(markerPath, 'utf8'));
+    }
+    catch {
+        return null;
+    }
+    if (typeof marker?.commandLockInode !== 'number' || marker.commandLockInode === fstatSync(fd).ino)
+        return null;
+    return legacyOwnerIsLive(marker, markerPath) ? marker : null;
+}
 // #5474: a tmp cleaner (or a crash mid-replace) can move or recreate
 // service.lock while the owner still holds its kernel lock on the ORIGINAL
 // object. Probing the path then opens a fresh, unlocked object and no longer
@@ -220,14 +242,15 @@ export function browserStatus(path) {
     const runtime = readBrowserRuntime(path);
     const fd = openCommandLock(join(runtime.directory, 'command.lock'));
     try {
-        const busy = !tryCommandLock(fd);
+        // A drifted command.lock object must not read as idle while its holder runs.
+        const busy = !tryCommandLock(fd) || Boolean(driftedCommandHolder(runtime.directory, fd));
         const diagnosticPath = join(runtime.directory, 'last-diagnostic.json');
         let lastDiagnostic;
         try {
             lastDiagnostic = JSON.parse(readFileSync(diagnosticPath, 'utf8'));
         }
         catch { /* No diagnostic has been recorded. */ }
-        return { state: busy ? 'busy' : existsSync(join(runtime.directory, 'interrupted.json')) ? 'interrupted' : 'idle',
+        return { state: busy ? 'busy' : existsSync(outcomeMarkerPath(runtime.directory)) ? 'interrupted' : 'idle',
             pid: runtime.pid, executable: runtime.executable, ...(lastDiagnostic ? { lastDiagnostic } : {}) };
     }
     finally {
@@ -300,7 +323,7 @@ export async function refreshBrowserRuntimeConnection({ env = process.env, fetch
         } // Connection is still current.
         const fd = openCommandLock(join(directory, 'command.lock'));
         try {
-            if (!tryCommandLock(fd))
+            if (!tryCommandLock(fd) || driftedCommandHolder(directory, fd))
                 throw new Error(`Browser commands are busy in ${directory}; retry --reload when idle`);
         }
         finally {
