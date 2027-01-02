@@ -37,7 +37,9 @@
 
 import { addCompletionReaction } from './completion-reaction.js';
 import { bindVerifiedInputContext } from './input-provenance.js';
+import { admitVerifiedTurn, releaseVerifiedTurn, type ActiveVerifiedTurn } from './verified-turn.js';
 import { compactNarrationPayloads } from './narration-compaction.js';
+import { runWithDeliveryTaskId } from './delivery-task-context.js';
 import {
   BaseAgent,
   MessageBuilder,
@@ -73,6 +75,11 @@ import { HistoryManager } from './history-manager.js';
 import crypto from 'node:crypto';
 import { SERVICE_VERSION } from '../version.js';
 import { appendFailureReportLink } from './failure-report-link.js';
+// Issue #5762 (T-120): one-line brief for the narration-silent heartbeat.
+import {
+  buildHeartbeatBrief, labelForToolUse, normalizeHeartbeatDetail,
+  type HeartbeatBriefSource, type HeartbeatToolNote, type ProgressHeartbeatDetail,
+} from './heartbeat-brief.js';
 
 // Type alias for backward compatibility within this module
 type UserInput = AgentUserInput;
@@ -272,8 +279,23 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
 
   // Start of the most recent turn, retained for activity diagnostics.
   private turnStartedAtMsPrivate = 0;
+  // Issue #5549: the verified human identity a chat is serving follows its
+  // native turn. A turn's input context is stashed when the input is queued
+  // and registered only when the iterator takes that input up
+  // (consumeTurnAnchor), so a message merely queued behind a running turn
+  // never replaces the running turn's identity; every path that ends the
+  // turn clears it, so a settled turn is never attributed a later CLI call.
+  private readonly verifiedTurnInputs = new Map<string, NonNullable<StreamingUserMessage['inputContext']>>();
+  private verifiedTurn?: ActiveVerifiedTurn;
+  private activeTurnMessageIdValue?: string;
   /** Message identity of the turn currently consumed by the persistent iterator. */
-  private activeTurnMessageId?: string;
+  private get activeTurnMessageId(): string | undefined { return this.activeTurnMessageIdValue; }
+  private set activeTurnMessageId(messageId: string | undefined) {
+    this.activeTurnMessageIdValue = messageId;
+    releaseVerifiedTurn(this.verifiedTurn);
+    this.verifiedTurn = messageId === undefined ? undefined : admitVerifiedTurn(this.verifiedTurnInputs.get(messageId));
+    if (messageId !== undefined) { this.verifiedTurnInputs.delete(messageId); }
+  }
   // Issue #5394: busy-queue notice context. The running turn's trigger line
   // is captured at its (non-queued) push; its latest decision narration is
   // refreshed as the turn streams. Both feed the one-line summary queued
@@ -394,6 +416,8 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
   private readonly turnRecovery?: ServiceTurnRecoveryStore;
   /** Issue #5400: sink for the per-chat last-failure registry. */
   private readonly failureRecorder?: ChatAgentConfig['failureRecorder'];
+  /** Issue #5762 (T-120): `agent.progressHeartbeat.detail`, normalized at construction. */
+  private readonly progressHeartbeatDetail: ProgressHeartbeatDetail;
   private serviceClosing = false;
   private restartInterruptionInProgress = false;
   private readonly recoveryRunIds = new Map<string, string>();
@@ -450,6 +474,21 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
   // The sticky root itself cannot be read at receipt time: every accepted
   // input (the supplement included) overwrites it with its own message id.
   private readonly turnStartAnchors = new Map<string, string | null | undefined>();
+
+  // #5758: busy-input supplements that arrived during the turn-start window —
+  // after the next turn's admission but before its first SDK event assigned
+  // activeTurnMessageId, when steer is not yet addressable and the supplement
+  // would otherwise queue as its own turn (the model then re-asks the question
+  // the supplement already answered). Each candidate IS the already-enqueued
+  // FIFO row, so a non-accepted retry keeps the exact queued-turn status quo;
+  // it gets exactly one steer retry when consumeTurnAnchor gives the turn
+  // receive capability. Bounded like every other per-session accounting map.
+  private readonly deferredLiveInputs = new Map<string, {
+    params: UserMessageParams;
+    content: string;
+    lifecycleContext: NonNullable<StreamingUserMessage['correlation']>;
+    generation: number;
+  }>();
 
   // Issue #3124: One-shot mode & task completion
   // When onceMode is true, processIterator closes the channel after the first
@@ -508,6 +547,7 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
       ].filter(Boolean).join('\n'),
     } : config.messageBuilderOptions);
     this.configureQueryOptions = config.configureQueryOptions;
+    this.progressHeartbeatDetail = normalizeHeartbeatDetail(config.progressHeartbeatDetail);
 
     this.logger.info(
       { chatId: this.boundChatId, skipHistory: config.skipHistory },
@@ -810,6 +850,7 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
   private rejectTurn(error: Error): void {
     this.busyMessageAdmissions.clear();
     this.turnsWithLiveInput.clear();
+    this.deferredLiveInputs.clear();
     for (const [messageId, entry] of this.turnCompletions) {
       if (!entry.settled) {
         this.completeRecoveryInput(messageId);
@@ -1620,6 +1661,17 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
       // belongs to the original turn and must not consume the next anchor.
       this.lastTurnMessage = params;
       enqueueTurnAnchor();
+      // Issue #5549: this input starts a turn of its own — keep its verified
+      // identity until the iterator takes it up (a steer stays in the running turn).
+      if (userMessage.inputContext) {
+        this.verifiedTurnInputs.delete(messageId);
+        this.verifiedTurnInputs.set(messageId, userMessage.inputContext);
+        while (this.verifiedTurnInputs.size > MAX_TURN_COMPLETIONS) {
+          const oldest = this.verifiedTurnInputs.keys().next().value;
+          if (oldest === undefined) { break; }
+          this.verifiedTurnInputs.delete(oldest);
+        }
+      }
       const busyBeforePush = queuedBehindActiveTurn && this.isBusy;
       // Issue #5470 remaining item ① (T-039): mark inputs that waited behind
       // a running turn; the pickup notice at consumeTurnAnchor reads this.
@@ -1665,6 +1717,29 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
         const attachmentKeys = (attachments ?? [])
           .map(attachment => this.attachmentConsumptionKey(attachment));
         if (attachmentKeys.length > 0) { this.noteQueuedAttachmentInput(messageId, attachmentKeys); }
+      }
+      // #5758: a text supplement that arrived while the next turn is admitted
+      // but has not yet produced its first SDK event cannot steer yet —
+      // activeTurnMessageId is only assigned at that first event, so the
+      // supplement queues as its own turn and the model re-asks the question
+      // it already answered. Register it for exactly one deferred steer retry
+      // at first-event capability (flushDeferredLiveInputs); the FIFO row
+      // stays, so any failure mode is exactly the queued-turn status quo.
+      if (busyBeforePush && !attachmentOnly && this.activeTurnMessageId === undefined &&
+          typeof this.queryHandle?.steer === 'function' && !this.queryHandle?.capacityQueued &&
+          this.pendingTurnMessageIds.length >= 2 && !this.deferredLiveInputs.has(messageId) &&
+          this.pendingTurnOwnsDeferredInput(params)) {
+        this.deferredLiveInputs.set(messageId, {
+          params, content: enhancedContent, lifecycleContext, generation: this.sessionGeneration,
+        });
+        while (this.deferredLiveInputs.size > MAX_TURN_COMPLETIONS) {
+          const oldest = this.deferredLiveInputs.keys().next().value;
+          if (oldest === undefined) { break; }
+          this.deferredLiveInputs.delete(oldest);
+        }
+        this.logger.info({ chatId, messageId,
+          queueHeadMessageId: this.pendingTurnMessageIds[0], generation: this.sessionGeneration,
+        }, 'Supplement arrived during turn start; deferring one steer retry to first-event capability (#5758)');
       }
       if (!text.trimStart().startsWith('/')) {
         if (includeStableContext) {
@@ -1734,6 +1809,21 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
     }
     const inputKey = params.replyRootId !== undefined ? params.replyRootId ?? undefined : params.threadRootId;
     return inputKey === this.turnStartThreadKeys.get(sourceMessageId);
+  }
+
+  /**
+   * #5758: same explicit-identity ownership rule as activeTurnOwnsInput, but
+   * against the FIFO's head turn — the turn that will adopt the next anchor —
+   * because the deferral window precedes activeTurnMessageId assignment.
+   * Unknown head identity fails open to steer, matching #5464.
+   */
+  private pendingTurnOwnsDeferredInput(params: UserMessageParams): boolean {
+    const [headMessageId] = this.pendingTurnMessageIds;
+    if (headMessageId === undefined || !this.turnStartThreadKeys.has(headMessageId)) {
+      return true;
+    }
+    const inputKey = params.replyRootId !== undefined ? params.replyRootId ?? undefined : params.threadRootId;
+    return inputKey === this.turnStartThreadKeys.get(headMessageId);
   }
 
   /**
@@ -1977,6 +2067,56 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
     void notify(this.buildBusyInputReceipt('supplement',
       this.pendingTurnMessageIds.length, params.attachments));
     return true;
+  }
+
+  /**
+   * #5758: retry the turn-start-window supplements exactly once, at the
+   * moment the running turn first becomes steerable (consumeTurnAnchor just
+   * assigned activeTurnMessageId on the turn's first SDK event — before the
+   * model's text can start the clarification the supplement already answers).
+   *
+   * Every candidate is ALSO a queued FIFO row. A non-accepted retry
+   * (LiveInputRejectedError) therefore keeps the exact status quo: the row
+   * stays and runs as its own turn. An accepted or settled-unknown retry must
+   * instead be removed from the FIFO and settled here — the #5434
+   * dequeue-guard template — so the backend never dequeues a second copy of
+   * an input that was already merged into the running turn. The user-visible
+   * confirmation is the same unified #5713 supplement receipt tryLiveInput
+   * already delivers; no second notice is sent here.
+   */
+  private async flushDeferredLiveInputs(): Promise<void> {
+    if (this.deferredLiveInputs.size === 0) { return; }
+    for (const [messageId, candidate] of [...this.deferredLiveInputs]) {
+      // One shot per candidate: drop it before attempting, so a superseded
+      // or failed attempt can never retrigger on a later anchor.
+      this.deferredLiveInputs.delete(messageId);
+      if (this.disposed || this.sessionGeneration !== candidate.generation ||
+          this.stoppedQueryGenerations.has(candidate.generation) ||
+          !!this.abortController?.signal.aborted || this.activeTurnMessageId === undefined) { continue; }
+      const steered = await this.tryLiveInput(candidate.params, candidate.content, candidate.lifecycleContext);
+      if (!steered) { continue; }
+      const entry = this.turnCompletions.get(messageId);
+      // Only a still-live completion is settled here: after a session
+      // replacement rejectTurn() already settled every queued row, and the
+      // FIFO row must simply not survive as a duplicate.
+      if (entry && !entry.settled) {
+        const anchorIndex = this.pendingTurnMessageIds.indexOf(messageId);
+        const anchor = anchorIndex >= 0 ? this.pendingTurnAnchors[anchorIndex] : undefined;
+        this.removePendingTurn(candidate.lifecycleContext.runId);
+        this.resolveTurn(messageId);
+        this.completeRecoveryInput(messageId);
+        try { await this.callbacks.onDone?.(candidate.lifecycleContext.chatId, anchor ?? messageId); }
+        catch (doneError) {
+          this.logger.error({ err: doneError, chatId: candidate.lifecycleContext.chatId, messageId },
+            'Failed to finish turn-start supplement steered into the running turn (#5758)');
+        }
+      } else {
+        this.removePendingTurn(candidate.lifecycleContext.runId);
+      }
+      this.logger.info({ event: 'agent_turn', state: 'completed', ...candidate.lifecycleContext,
+        activeTurnMessageId: this.activeTurnMessageId, user_visible: false,
+      }, 'Turn-start supplement merged into the running turn at first-event capability (#5758)');
+    }
   }
 
   /**
@@ -2272,6 +2412,7 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
       this.pendingTurnMessageIds = [];
       this.pendingTurnAnchors = [];
       this.activeTurnMessageId = undefined;
+      this.deferredLiveInputs.clear();
       for (const transport of [this.channel, this.queryHandle]) {
         try { transport?.close(); }
         catch (closeError) {
@@ -2373,7 +2514,9 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
     }
     if (probe) { this.sendCircuitProbeInFlight = true; }
     try {
-      const sentMessageId = await this.callbacks.sendMessage(chatId, content, threadRoot);
+      // #5788: name the run that owes the peer this message, so a channel can
+      // bind a refused attachment's pending-delivery record to the task.
+      const sentMessageId = await runWithDeliveryTaskId(context.runId, () => this.callbacks.sendMessage(chatId, content, threadRoot));
       const messageId = typeof sentMessageId === 'string' ? sentMessageId : undefined;
       receipt?.(messageId);
       if (circuitEpoch === this.sendCircuitEpoch) {
@@ -2738,6 +2881,13 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
     let turnPendingToolResults = 0;
     let heartbeatSendInFlight = false;
     const turnToolUsage = new Map<string, number>();
+    // Issue #5762 (T-120): input of the heartbeat brief — tool notes and
+    // usage since the LAST heartbeat (window-scoped, reset on send), plus the
+    // outstanding call the timer backstop may be parked in (#5719).
+    const windowToolNotes: HeartbeatToolNote[] = [];
+    const windowToolUsage = new Map<string, number>();
+    let pendingToolNote: HeartbeatToolNote | undefined;
+    let pendingToolStartedAtMs = 0;
     // Issue #4194: count substantive user-visible output sent this turn
     // (excludes the ✅ Complete result marker) so empty turns are detectable.
     let userVisibleOutputCount = 0;
@@ -2789,6 +2939,12 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
         turnResultTruncated = false;
         this.activeTurnMessageId = currentTurnMessageId;
         this.activityThreadRootId = currentTurnAnchor ?? undefined;
+        // #5758: this turn just gained receive capability — its first SDK
+        // event adopted the FIFO anchor and activeTurnMessageId now names the
+        // steerable owner. Retry the turn-start-window supplements once each,
+        // before the model's text events can begin the clarification they
+        // already answered. No-op unless a supplement was registered.
+        void this.flushDeferredLiveInputs();
         // Issue #5470 remaining item ① (T-039): the moment a QUEUED input is
         // actually taken up by the next turn is user-visible. During long
         // waits the sender otherwise cannot tell whether their input was
@@ -2814,6 +2970,9 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
         turnToolsSinceHeartbeat = 0;
         turnPendingToolResults = 0;
         turnToolUsage.clear();
+        windowToolNotes.length = 0;
+        windowToolUsage.clear();
+        pendingToolNote = undefined;
         turnFailedWithConnectivityIssue = false;
       }
       return currentTurnAnchor ?? undefined;
@@ -2943,6 +3102,9 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
       heartbeatSendInFlight = true;
       let toolsSinceLast = 0;
       let elapsedMs = 0;
+      // Issue #5762 (T-120): kind + length only — never the brief text (#4774).
+      let briefSource: HeartbeatBriefSource = 'none';
+      let briefLength = 0;
       try {
         toolsSinceLast = turnToolsSinceHeartbeat;
         const summary = this.activeTurnNarration || this.activeTurnTriggerLine;
@@ -2950,9 +3112,30 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
         const activityText = toolsSinceLast > 0
           ? `期间完成 ${toolsSinceLast} 次工具调用（累计 ${toolCallCount} 次）。`
           : `仍在等待当前工具返回（本轮累计 ${toolCallCount} 次工具调用）。`;
+        // Issue #5762 (T-120): one bounded line of "what is it doing" from
+        // already-held tool metadata — no model call, no raw tool input. On the
+        // timer backstop with no completed call it names the awaited tool.
+        const waitingNote = toolsSinceLast === 0 ? pendingToolNote : undefined;
+        const brief = buildHeartbeatBrief(this.progressHeartbeatDetail, {
+          notes: windowToolNotes,
+          usage: windowToolUsage,
+          ...(waitingNote
+            ? {
+              waiting: {
+                toolName: waitingNote.toolName,
+                label: waitingNote.label,
+                source: waitingNote.source,
+                elapsedText: formatElapsedForNotice(now - pendingToolStartedAtMs),
+              },
+            }
+            : {}),
+        });
+        briefSource = brief.source;
+        briefLength = brief.length;
         const text =
           `⏳ 本轮仍在执行：${summary ? `「${summary}」` : '当前任务'}已运行 ${formatElapsedForNotice(elapsedMs)}，` +
-          `最近 ${formatElapsedForNotice(silenceMs)} 无模型播报，${activityText}无需干预，结果产出后会自动回复。`;
+          `最近 ${formatElapsedForNotice(silenceMs)} 无模型播报，${activityText}` +
+          `${brief.line ? `\n${brief.line}\n` : ''}无需干预，结果产出后会自动回复。`;
         // Issue #5719 (T-102): through the accounting wrapper — an undelivered
         // heartbeat is a recorded failed attempt, never a silent "delivered".
         await deliverProgress('heartbeat', text, resolveReplyThreadRoot());
@@ -2960,13 +3143,15 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
         // Reset both clocks (delivered or not) so a broken channel cannot
         // produce a retry burst (#5654 semantics preserved).
         turnLastProgressAtMs = Date.now();
+        windowToolNotes.length = 0;
+        windowToolUsage.clear();
         turnToolsSinceHeartbeat = 0;
         turnHeartbeatsSent++;
         heartbeatSendInFlight = false;
       }
       this.logger.info(
         { chatId, trigger, heartbeatIndex: turnHeartbeatsSent, silenceMs, toolsSinceLast,
-          toolCallCount, elapsedMs, pendingToolResults: turnPendingToolResults },
+          toolCallCount, elapsedMs, pendingToolResults: turnPendingToolResults, briefSource, briefLength },
         'Narration-silent progress heartbeat sent (#5654/#5719)'
       );
     };
@@ -3013,6 +3198,7 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
       this.pendingTurnMessageIds = [];
       this.pendingTurnAnchors = [];
       this.activeTurnMessageId = undefined;
+      this.deferredLiveInputs.clear();
       const classification = tagErrorCategory(error);
       for (const { context, anchor } of affected) {
         const failure = failureContext(context, anchor, startupCategory ? 'startup-failure'
@@ -3251,6 +3437,16 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
           // Issue #5719 (T-102): this tool call is now outstanding — the
           // timer backstop's liveness proof while its result is pending.
           turnPendingToolResults++;
+          // Issue #5762 (T-120): window-scoped metadata for the heartbeat
+          // brief — whitelisted label fields only, never the raw input.
+          const toolNote: HeartbeatToolNote = { toolName: heartbeatToolName };
+          const labelled = labelForToolUse(heartbeatToolName, parsed.metadata?.toolInput);
+          if (labelled) { toolNote.label = labelled.label; toolNote.source = labelled.source; }
+          if (windowToolNotes.length >= 12) { windowToolNotes.shift(); }
+          windowToolNotes.push(toolNote);
+          windowToolUsage.set(heartbeatToolName, (windowToolUsage.get(heartbeatToolName) ?? 0) + 1);
+          pendingToolNote = toolNote;
+          pendingToolStartedAtMs = Date.now();
           await maybeSendProgressHeartbeat();
           const now = Date.now();
           const sinceLastTool = lastToolCallMs ? now - lastToolCallMs : undefined;
@@ -3267,6 +3463,8 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
         // settle the outstanding count that authorizes timer heartbeats.
         if (parsed.type === 'tool_result') {
           turnPendingToolResults = Math.max(0, turnPendingToolResults - 1);
+          // Issue #5762 (T-120): nothing is awaited once the last call settles.
+          if (turnPendingToolResults === 0) { pendingToolNote = undefined; }
         }
 
         // A backend-confirmed interruption is a control outcome. Reuse the
@@ -3601,6 +3799,7 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
             this.isSessionActive = false;
             this.isProcessingMessage = false;
             this.activeTurnMessageId = undefined;
+            this.deferredLiveInputs.clear();
             this.resolveTurn(currentTurnMessageId);
             if (this.callbacks.onDone) {
               const threadRoot = this.conversationOrchestrator.getThreadRoot(chatId);
@@ -4150,6 +4349,7 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
             turnResultText = '';
             turnResultTruncated = false;
             this.activeTurnMessageId = undefined;
+            this.deferredLiveInputs.clear();
             // Turn boundary: events after this point belong to a later turn,
             // so a terminal task_notification here outranks any snapshot the
             // settled turn observed (#5330 same-turn bookend scoping).
@@ -4283,6 +4483,7 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
         this.isSessionActive = false;
         this.isProcessingMessage = false;
         this.activeTurnMessageId = undefined;
+        this.deferredLiveInputs.clear();
         if (!interruptedByServiceRestart) {
           const delivered = await this.deliverUserVisible(chatId, stopReason ?? '⏹️ 本轮已停止。', threadRoot);
           for (const context of interruptedContexts.values()) {
@@ -4313,6 +4514,7 @@ export class ChatAgent extends BaseAgent implements ChatAgentInterface {
         this.isSessionActive = false;
         this.isProcessingMessage = false;
         this.activeTurnMessageId = undefined;
+        this.deferredLiveInputs.clear();
       }
       this.logger.info(
         { chatId, messageCount, myGeneration, currentGeneration: this.sessionGeneration },

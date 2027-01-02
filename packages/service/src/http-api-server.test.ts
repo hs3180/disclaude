@@ -17,8 +17,10 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Readable } from 'node:stream';
 import { EventEmitter } from 'node:events';
 import { HttpApiServer, type StatusResponse, type PushResponse } from './http-api-server.js';
+import { AgentTaskEntryError, type AgentTaskEntryErrorCode } from './agents/agent-task-entry.js';
+import { TaskQuestionRequestError } from './goals/task-question-rest.js';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { TopicGroupMessageEvent } from '@disclaude/core';
+import { AppError, ErrorCategory, ErrorSeverity, type TopicGroupMessageEvent } from '@disclaude/core';
 
 /** Options for building a mock request. */
 interface MockRequestOptions {
@@ -161,6 +163,142 @@ describe('HttpApiServer', () => {
       const response = await dispatch(server, { ...options, body: JSON.stringify(request) });
       expect(response.statusCode).toBe(500);
       expect(response.body).not.toContain('synthetic-sensitive-error');
+    });
+  });
+
+  describe('POST /api/agent-tasks* (Issue #5549)', () => {
+    const auth = { authorization: 'Bearer agent-token' };
+    const start = { chatId: 'chat', task: 'summarize the notes', workingDirectory: 'notes', operationId: 'op-1' };
+    const wired = () => {
+      const entry = { start: vi.fn(), result: vi.fn(), stop: vi.fn() };
+      server = new HttpApiServer({ port: 0, apiToken: 'agent-token' });
+      server.setAgentTaskEntry(entry);
+      return entry;
+    };
+    const codeOf = (body: string): string | undefined => (JSON.parse(body) as { code?: string }).code;
+
+    it('starts executable work only with configured authentication, a wired entry and a bearer token', async () => {
+      const entry = { start: vi.fn(), result: vi.fn(), stop: vi.fn() };
+      server.setAgentTaskEntry(entry);
+      const options = { method: 'POST', url: '/api/agent-tasks', headers: auth, body: JSON.stringify(start) };
+      expect((await dispatch(server, options)).statusCode).toBe(503);
+      server = new HttpApiServer({ port: 0, apiToken: 'agent-token' });
+      expect((await dispatch(server, options)).statusCode).toBe(503);
+      server.setAgentTaskEntry(entry);
+      expect((await dispatch(server, { ...options, headers: {} })).statusCode).toBe(401);
+      expect(entry.start).not.toHaveBeenCalled();
+      // The body reaches the entry unchanged: identity keys are refused there, once, for REST and CLI alike.
+      entry.start.mockResolvedValue({ id: 'task-1', state: 'running' });
+      const response = await dispatch(server, options);
+      expect(response.statusCode).toBe(200);
+      expect(entry.start).toHaveBeenCalledExactlyOnceWith(start);
+      expect(JSON.parse(response.body)).toEqual({ ok: true, id: 'task-1', state: 'running' });
+    });
+
+    it('refuses a body that is not a JSON object before reaching the entry', async () => {
+      const entry = wired();
+      const options = { method: 'POST', url: '/api/agent-tasks', headers: auth };
+      expect((await dispatch(server, { ...options, body: '[]' })).statusCode).toBe(400);
+      expect((await dispatch(server, { ...options, body: '"task"' })).statusCode).toBe(400);
+      expect(entry.start).not.toHaveBeenCalled();
+    });
+
+    it('maps entry refusals to 400/403/404/503 with code+message and never reflects other failures', async () => {
+      const entry = wired();
+      const options = { method: 'POST', url: '/api/agent-tasks', headers: auth, body: JSON.stringify(start) };
+      const cases: Array<[AgentTaskEntryErrorCode, number]> = [
+        ['invalid-request', 400], ['project-unavailable', 400], ['directory-unavailable', 400],
+        ['directory-outside-project', 400], ['rejected', 400], ['no-verified-turn', 403],
+        ['not-found', 404], ['closing', 503],
+      ];
+      for (const [code, status] of cases) {
+        entry.start.mockRejectedValueOnce(new AgentTaskEntryError(code, `refused: ${code}`));
+        const response = await dispatch(server, options);
+        expect(response.statusCode).toBe(status);
+        expect(JSON.parse(response.body)).toEqual({ ok: false, code, message: `refused: ${code}` });
+      }
+      entry.start.mockRejectedValueOnce(new Error('synthetic-sensitive-error'));
+      const response = await dispatch(server, options);
+      expect(response.statusCode).toBe(500);
+      expect(JSON.parse(response.body)).toEqual({ ok: false, code: 'internal', message: 'Agent task request failed' });
+      expect(response.body).not.toContain('synthetic-sensitive-error');
+    });
+
+    it('result takes {chatId, id, wait?} only, forwards wait when given, and answers as the entry reports', async () => {
+      const entry = wired();
+      const options = { method: 'POST', url: '/api/agent-tasks/result', headers: auth };
+      const refused = [
+        { id: 'task-1' }, { chatId: 'chat' }, { chatId: 'chat', id: 'task-1', wait: -1 },
+        { chatId: 'chat', id: 'task-1', wait: '5' }, { chatId: 'chat', id: 'task-1', actorId: 'forged' },
+      ];
+      for (const body of refused) {
+        const response = await dispatch(server, { ...options, body: JSON.stringify(body) });
+        expect(response.statusCode).toBe(400);
+        expect(codeOf(response.body)).toBe('invalid-request');
+      }
+      expect(entry.result).not.toHaveBeenCalled();
+      entry.result.mockResolvedValueOnce({ id: 'task-1', state: 'running' });
+      expect(JSON.parse((await dispatch(server, { ...options, body: JSON.stringify({ chatId: 'chat', id: 'task-1' }) })).body))
+        .toEqual({ ok: true, id: 'task-1', state: 'running' });
+      expect(entry.result).toHaveBeenLastCalledWith('task-1', 'chat', {});
+      const settled = { id: 'task-1', state: 'settled', outcome: 'succeeded', truncated: true, text: 'partial' };
+      entry.result.mockResolvedValueOnce(settled);
+      expect(JSON.parse((await dispatch(server, { ...options, body: JSON.stringify({ chatId: 'chat', id: 'task-1', wait: 2.5 }) })).body))
+        .toEqual({ ok: true, ...settled });
+      expect(entry.result).toHaveBeenLastCalledWith('task-1', 'chat', { wait: 2.5 });
+      entry.result.mockRejectedValueOnce(new AgentTaskEntryError('not-found', 'no such task for this chat'));
+      expect((await dispatch(server, { ...options, body: JSON.stringify({ chatId: 'other', id: 'task-1' }) })).statusCode).toBe(404);
+    });
+
+    it('stop takes {chatId, id} only and returns the entry verdict', async () => {
+      const entry = wired();
+      const options = { method: 'POST', url: '/api/agent-tasks/stop', headers: auth };
+      expect((await dispatch(server, { ...options, body: JSON.stringify({ chatId: 'chat', id: 'task-1', wait: 1 }) })).statusCode).toBe(400);
+      expect((await dispatch(server, { ...options, body: JSON.stringify({ id: 'task-1' }) })).statusCode).toBe(400);
+      expect(entry.stop).not.toHaveBeenCalled();
+      entry.stop.mockReturnValueOnce({ id: 'task-1', stopped: true });
+      const response = await dispatch(server, { ...options, body: JSON.stringify({ chatId: 'chat', id: 'task-1' }) });
+      expect(JSON.parse(response.body)).toEqual({ ok: true, id: 'task-1', stopped: true });
+      expect(entry.stop).toHaveBeenCalledExactlyOnceWith('task-1', 'chat');
+    });
+  });
+
+  describe('POST /api/task-questions (#5591 G1)', () => {
+    const request = { chatId: 'chat', actorId: 'actor', projectRoot: '/tmp/project', sourceMessageId: 'om-source', question: 'Which dataset?' };
+    const record = { version: 1, revision: 2, question: { ...request, id: 'host-generated', taskKey: 'goal-1' }, cancelled: false, delivery: 'delivered', wake: 'none', updatedAt: '2026-11-27T22:00:00.000Z' };
+    it('requires configured authentication and delegates only a well-formed ask to the host', async () => {
+      const ask = vi.fn().mockResolvedValue(record);
+      const handlers = { ask };
+      server.setTaskQuestionHandler(handlers);
+      const options = { method: 'POST', url: '/api/task-questions', body: JSON.stringify(request) };
+      const auth = { headers: { authorization: 'Bearer agent-token' } };
+      expect((await dispatch(server, options)).statusCode).toBe(503);
+      server = new HttpApiServer({ port: 0, apiToken: 'agent-token' });
+      expect((await dispatch(server, { ...options, ...auth })).statusCode).toBe(503);
+      server.setTaskQuestionHandler(handlers);
+      expect((await dispatch(server, options)).statusCode).toBe(401);
+      expect(ask).not.toHaveBeenCalled();
+      const response = await dispatch(server, { ...options, ...auth });
+      expect(response.statusCode).toBe(200);
+      expect(ask).toHaveBeenCalledExactlyOnceWith(request);
+      expect(JSON.parse(response.body)).toEqual({ ok: true, record });
+    });
+    it('rejects malformed or unverifiable bodies and reflects only the host admission verdict', async () => {
+      server = new HttpApiServer({ port: 0, apiToken: 'agent-token' });
+      const ask = vi.fn().mockRejectedValue(new Error('synthetic-sensitive-error'));
+      server.setTaskQuestionHandler({ ask });
+      const options = { method: 'POST', url: '/api/task-questions', headers: { authorization: 'Bearer agent-token' } };
+      expect((await dispatch(server, { ...options, body: '{not json' })).statusCode).toBe(400);
+      expect((await dispatch(server, { ...options, body: JSON.stringify({ ...request, actorId: undefined }) })).statusCode).toBe(400);
+      expect((await dispatch(server, { ...options, body: JSON.stringify({ ...request, projectRoot: 'relative' }) })).statusCode).toBe(400);
+      expect(ask).not.toHaveBeenCalled();
+      const response = await dispatch(server, { ...options, body: JSON.stringify(request) });
+      expect(response.statusCode).toBe(500);
+      expect(response.body).not.toContain('synthetic-sensitive-error');
+      ask.mockRejectedValueOnce(new TaskQuestionRequestError(409, 'rejected', 'No live Goal turn of this user and Project admits this task question'));
+      const rejected = await dispatch(server, { ...options, body: JSON.stringify(request) });
+      expect(rejected.statusCode).toBe(409);
+      expect(JSON.parse(rejected.body)).toEqual({ ok: false, reason: 'rejected', message: 'No live Goal turn of this user and Project admits this task question' });
     });
   });
 
@@ -343,6 +481,116 @@ describe('HttpApiServer', () => {
       });
       expect(statusCode).toBe(500);
       expect(JSON.parse(body).message).toContain('file not found');
+    });
+
+    // Issue #5788 ①: a channel that rejects an oversize attachment LOCALLY
+    // (before any platform call) must surface as a structured 413 carrying the
+    // published ceiling — not as a generic 500 the caller would retry.
+    it('should return 413 with the published limit when the channel rejects an oversize attachment (#5788)', async () => {
+      const limitBytes = 20 * 1024 * 1024;
+      server.setUploadFileHandler(vi.fn().mockRejectedValue(new AppError(
+        'WeChat file exceeds the 20 MiB (20971520 bytes) attachment limit',
+        ErrorCategory.VALIDATION,
+        ErrorSeverity.WARN,
+        {
+          userMessage: `附件超过微信 20 MiB 上限(${limitBytes + 1} 字节),未发送`,
+          context: { code: 'attachment_too_large', limitBytes, actualBytes: limitBytes + 1, channel: 'wechat' },
+        },
+      )));
+
+      const { statusCode, body } = await dispatch(server, {
+        method: 'POST',
+        url: '/api/upload-file',
+        headers: { 'content-type': 'application/json' },
+        body: validBody,
+      });
+
+      expect(statusCode).toBe(413);
+      const data = JSON.parse(body) as {
+        ok: boolean;
+        code: string;
+        message: string;
+        userMessage?: string;
+        limitBytes: number;
+        actualBytes: number;
+        channel: string;
+      };
+      expect(data.ok).toBe(false);
+      expect(data.code).toBe('attachment_too_large');
+      expect(data.message).toContain('20 MiB');
+      expect(data.userMessage).toContain('20 MiB');
+      expect(data.limitBytes).toBe(limitBytes);
+      expect(data.actualBytes).toBe(limitBytes + 1);
+      expect(data.channel).toBe('wechat');
+    });
+
+    it('should keep 500 for AppErrors that are not the attachment ceiling (#5788)', async () => {
+      server.setUploadFileHandler(vi.fn().mockRejectedValue(new AppError('cdn unreachable', ErrorCategory.UNKNOWN)));
+      const { statusCode, body } = await dispatch(server, {
+        method: 'POST',
+        url: '/api/upload-file',
+        headers: { 'content-type': 'application/json' },
+        body: validBody,
+      });
+      expect(statusCode).toBe(500);
+      expect(JSON.parse(body).message).toContain('cdn unreachable');
+    });
+
+    // Issue #5788 ②: the "completed, pending delivery" ledger is queryable, so a
+    // caller can tell a refused attachment ("pending") from a delivered one.
+    // "No ledger for this channel" (404) must never read as "nothing pending" (200 []).
+    describe('GET /api/pending-deliveries', () => {
+      const entry = {
+        id: 'p-1', peer: 'peer-a', filePath: '/tmp/out.mp4', sha256: 'a'.repeat(64), fileName: 'out.mp4',
+        kind: 'video' as const, bytes: 21 * 1024 * 1024, classification: 'platform_rejected' as const, apiCode: -2,
+        diagnosticId: 'diag-1', createdAt: '2026-12-08T09:00:00.000Z', attempts: 0, status: 'pending' as const,
+      };
+
+      it('should list a channel ledger with the peer filter passed through (#5788)', async () => {
+        const provider = vi.fn().mockResolvedValue([entry]);
+        server.setPendingDeliveriesProvider(provider);
+        const { statusCode, body } = await dispatch(server, { method: 'GET', url: '/api/pending-deliveries?channelId=wechat&peer=peer-a' });
+        expect(statusCode).toBe(200);
+        expect(provider).toHaveBeenCalledWith('wechat', 'peer-a');
+        const data = JSON.parse(body) as { ok: boolean; channelId: string; deliveries: typeof entry[] };
+        expect(data.ok).toBe(true);
+        expect(data.channelId).toBe('wechat');
+        expect(data.deliveries).toEqual([entry]);
+        expect(data.deliveries[0].status).toBe('pending');
+      });
+
+      it('should distinguish an empty ledger (200 []) from a channel without one (404) (#5788)', async () => {
+        server.setPendingDeliveriesProvider(vi.fn().mockResolvedValue([]));
+        const empty = await dispatch(server, { method: 'GET', url: '/api/pending-deliveries?channelId=wechat' });
+        expect(empty.statusCode).toBe(200);
+        expect(JSON.parse(empty.body)).toEqual({ ok: true, channelId: 'wechat', deliveries: [] });
+
+        server.setPendingDeliveriesProvider(vi.fn().mockResolvedValue(undefined));
+        const unsupported = await dispatch(server, { method: 'GET', url: '/api/pending-deliveries?channelId=feishu:main' });
+        expect(unsupported.statusCode).toBe(404);
+        const data = JSON.parse(unsupported.body) as { ok: boolean; code: string; channelId: string };
+        expect(data.ok).toBe(false);
+        expect(data.code).toBe('channel_unsupported');
+        expect(data.channelId).toBe('feishu:main');
+      });
+
+      it('should reject a request without channelId (400) and without a reader (503) (#5788)', async () => {
+        const missing = await dispatch(server, { method: 'GET', url: '/api/pending-deliveries' });
+        expect(missing.statusCode).toBe(400);
+        expect(JSON.parse(missing.body).code).toBe('channel_required');
+
+        server.setPendingDeliveriesProvider(vi.fn());
+        (server as unknown as { pendingDeliveriesProvider?: unknown }).pendingDeliveriesProvider = undefined;
+        const unavailable = await dispatch(server, { method: 'GET', url: '/api/pending-deliveries?channelId=wechat' });
+        expect(unavailable.statusCode).toBe(503);
+      });
+
+      it('should surface a ledger read failure as 500 without inventing a delivery state (#5788)', async () => {
+        server.setPendingDeliveriesProvider(vi.fn().mockRejectedValue(new Error('Cannot read WeChat pending-delivery.json')));
+        const { statusCode, body } = await dispatch(server, { method: 'GET', url: '/api/pending-deliveries?channelId=wechat' });
+        expect(statusCode).toBe(500);
+        expect(JSON.parse(body)).toEqual({ ok: false, message: 'Cannot read WeChat pending-delivery.json' });
+      });
     });
 
     it('should include messageId in the response when the handler confirms delivery (#5630)', async () => {
@@ -1222,6 +1470,120 @@ describe('HttpApiServer', () => {
     });
   });
 
+  describe('POST /api/push runtime binding + POST /api/agent-runtime (#4913)', () => {
+    const activeProfile = { agentBackend: 'codex', model: 'gpt-5.2-codex', reasoningEffort: 'high' };
+
+    it('binds the declared runtime BEFORE routing the first prompt and echoes the profile', async () => {
+      const pushHandler = vi.fn().mockResolvedValue(undefined);
+      server.setPushHandler(pushHandler);
+      const declarer = vi.fn().mockResolvedValue({ ok: true, active: activeProfile });
+      server.setRuntimeProfileDeclarer(declarer);
+
+      const { statusCode, body } = await dispatch(server, {
+        method: 'POST',
+        url: '/api/push',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chatId: 'oc_new_group', message: 'first prompt', runtime: { harness: 'codex', model: 'gpt-5.2-codex', reasoningEffort: 'high' } }),
+      });
+
+      expect(statusCode).toBe(200);
+      const data = JSON.parse(body) as { ok: boolean; profile?: typeof activeProfile };
+      expect(data.ok).toBe(true);
+      expect(data.profile).toEqual(activeProfile);
+      // Binding precedes prompt delivery.
+      expect(declarer).toHaveBeenCalledExactlyOnceWith('oc_new_group', { harness: 'codex', model: 'gpt-5.2-codex', reasoningEffort: 'high' }, 'http-push');
+      expect(pushHandler).toHaveBeenCalledExactlyOnceWith('oc_new_group', 'first prompt');
+      const [declarerOrder] = declarer.mock.invocationCallOrder;
+      const [pushOrder] = pushHandler.mock.invocationCallOrder;
+      expect(declarerOrder).toBeLessThan(pushOrder);
+    });
+
+    it('rejects the push without delivering the prompt when resolution fails (422)', async () => {
+      const pushHandler = vi.fn().mockResolvedValue(undefined);
+      server.setPushHandler(pushHandler);
+      server.setRuntimeProfileDeclarer(
+        vi.fn().mockResolvedValue({ ok: false, error: 'unknown harness: grok' })
+      );
+
+      const { statusCode, body } = await dispatch(server, {
+        method: 'POST',
+        url: '/api/push',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chatId: 'oc_new_group', message: 'first prompt', runtime: { harness: 'grok' } }),
+      });
+
+      expect(statusCode).toBe(422);
+      const data = JSON.parse(body) as { ok: boolean; message: string };
+      expect(data.ok).toBe(false);
+      expect(data.message).toContain('unknown harness');
+      expect(pushHandler).not.toHaveBeenCalled();
+    });
+
+    it('returns 503 for a runtime declaration when no declarer is configured', async () => {
+      server.setPushHandler(vi.fn().mockResolvedValue(undefined));
+
+      const { statusCode } = await dispatch(server, {
+        method: 'POST',
+        url: '/api/push',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chatId: 'oc_test', message: 'hi', runtime: { harness: 'codex', model: 'gpt-5.2-codex' } }),
+      });
+      expect(statusCode).toBe(503);
+    });
+
+    it('validates a declaration via POST /api/agent-runtime without persisting (200 + profile)', async () => {
+      const declarer = vi.fn().mockResolvedValue({ ok: true, active: activeProfile });
+      server.setRuntimeProfileDeclarer(declarer);
+
+      const { statusCode, body } = await dispatch(server, {
+        method: 'POST',
+        url: '/api/agent-runtime',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chatId: 'oc_probe', runtime: { harness: 'codex', model: 'gpt-5.2-codex', reasoningEffort: 'high' } }),
+      });
+
+      expect(statusCode).toBe(200);
+      const data = JSON.parse(body) as { ok: boolean; profile?: typeof activeProfile };
+      expect(data.ok).toBe(true);
+      expect(data.profile).toEqual(activeProfile);
+      // Validate-only: persist=false is passed through.
+      expect(declarer).toHaveBeenCalledExactlyOnceWith('oc_probe', { harness: 'codex', model: 'gpt-5.2-codex', reasoningEffort: 'high' }, 'agent-runtime-validate', { persist: false });
+    });
+
+    it('answers 422 with the actionable error for an incompatible /api/agent-runtime declaration', async () => {
+      server.setRuntimeProfileDeclarer(
+        vi.fn().mockResolvedValue({ ok: false, error: 'reasoning effort is not supported by harness claude (supported: codex)' })
+      );
+
+      const { statusCode, body } = await dispatch(server, {
+        method: 'POST',
+        url: '/api/agent-runtime',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ runtime: { harness: 'claude', model: 'sonnet', reasoningEffort: 'high' } }),
+      });
+
+      expect(statusCode).toBe(422);
+      const data = JSON.parse(body) as { ok: boolean; message: string };
+      expect(data.ok).toBe(false);
+      expect(data.message).toContain('not supported');
+    });
+
+    it('returns 400 when /api/agent-runtime body lacks the runtime field', async () => {
+      server.setRuntimeProfileDeclarer(vi.fn());
+
+      const { statusCode, body } = await dispatch(server, {
+        method: 'POST',
+        url: '/api/agent-runtime',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chatId: 'oc_x' }),
+      });
+
+      expect(statusCode).toBe(400);
+      const data = JSON.parse(body) as { ok: boolean; message: string };
+      expect(data.message).toContain('Required field: runtime');
+    });
+  });
+
   describe('API Token authentication (Issue #3857)', () => {
     const testToken = 'test-secret-token-123';
     let authServer: HttpApiServer;
@@ -1392,6 +1754,33 @@ describe('HttpApiServer', () => {
       // Stopping again should be a no-op.
       await lifecycleServer.stop();
       expect(lifecycleServer.isRunning).toBe(false);
+    });
+  });
+
+  describe('GET /api/schedule/occurrences (Issue #5763)', () => {
+    it('validates taskId/at, forwards them and returns the record — or null when the ledger cannot answer', async () => {
+      const record = { taskId: 'morning-report', scheduledFor: '2026-11-25T00:00:00.000Z', status: 'missed', delivery: 'not-applicable' };
+      const handler = vi.fn().mockResolvedValueOnce(record).mockResolvedValueOnce(undefined);
+      server.setOccurrenceQueryHandler(handler);
+      expect((await dispatch(server, { method: 'GET', url: '/api/schedule/occurrences?taskId=morning-report' })).statusCode).toBe(400);
+      expect((await dispatch(server, { method: 'GET', url: '/api/schedule/occurrences?taskId=morning-report&at=yesterday' })).statusCode).toBe(400);
+      expect(handler).not.toHaveBeenCalled();
+      const response = await dispatch(server, { method: 'GET', url: '/api/schedule/occurrences?taskId=morning-report&at=2026-11-25T08:00:00%2B08:00' });
+      expect(response.statusCode).toBe(200);
+      expect(handler).toHaveBeenCalledExactlyOnceWith({ taskId: 'morning-report', at: '2026-11-25T08:00:00+08:00' });
+      expect(JSON.parse(response.body)).toEqual({ ok: true, occurrence: record });
+      // Ledger cannot answer (not wired / no start evidence) → explicit null, never an invented status.
+      const absent = await dispatch(server, { method: 'GET', url: '/api/schedule/occurrences?taskId=morning-report&at=2026-11-25T00:00:00Z' });
+      expect(JSON.parse(absent.body)).toEqual({ ok: true, occurrence: null });
+      server = new HttpApiServer({ port: 0, host: '127.0.0.1' });
+      expect((await dispatch(server, { method: 'GET', url: '/api/schedule/occurrences?taskId=morning-report&at=2026-11-25T00:00:00Z' })).statusCode).toBe(503);
+    });
+    it('is token-gated (schedule outcome data, not a health check)', async () => {
+      server = new HttpApiServer({ port: 0, apiToken: 'agent-token' });
+      const handler = vi.fn().mockResolvedValue(undefined);
+      server.setOccurrenceQueryHandler(handler);
+      expect((await dispatch(server, { method: 'GET', url: '/api/schedule/occurrences?taskId=t&at=2026-11-25T00:00:00Z' })).statusCode).toBe(401);
+      expect(handler).not.toHaveBeenCalled();
     });
   });
 

@@ -17,7 +17,7 @@
 
 
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { FeishuChannel, extractChatIdFromEvent, type FeishuChannelConfig } from './feishu-channel.js';
 import { MessageHandler, WelcomeHandler, WsConnectionManager } from './feishu/index.js';
 import type { EventDispatcher } from '@larksuiteoapi/node-sdk';
@@ -77,10 +77,13 @@ const mockTriggerModeManager = vi.hoisted(() => ({
 const mockMentionDetector = vi.hoisted(() => ({
   setClient: vi.fn(),
   fetchBotInfo: vi.fn().mockResolvedValue(undefined),
+  hasBotInfo: vi.fn().mockReturnValue(true),
   getBotInfo: vi.fn().mockReturnValue(undefined),
 }));
 
-vi.mock('./feishu/index.js', () => ({
+vi.mock('./feishu/index.js', async () => ({
+  // Issue #5794: keep the real recovery loop; only the collaborators are stubbed.
+  ...(await vi.importActual<typeof import('./feishu/bot-identity-recovery.js')>('./feishu/bot-identity-recovery.js')),
   TriggerModeManager: vi.fn(class {
     isTriggerEnabled = mockTriggerModeManager.isTriggerEnabled;
     setTriggerEnabled = mockTriggerModeManager.setTriggerEnabled;
@@ -89,6 +92,7 @@ vi.mock('./feishu/index.js', () => ({
   MentionDetector: vi.fn(class {
     setClient = mockMentionDetector.setClient;
     fetchBotInfo = mockMentionDetector.fetchBotInfo;
+    hasBotInfo = mockMentionDetector.hasBotInfo;
     getBotInfo = mockMentionDetector.getBotInfo;
   }),
   WelcomeHandler: vi.fn(class {
@@ -635,5 +639,53 @@ describe('FeishuChannel trigger mode delegation', () => {
 
     expect(manager).toBeDefined();
     expect(typeof manager.isTriggerEnabled).toBe('function');
+  });
+});
+
+describe('bot identity recovery after WebSocket ready (Issue #5794)', () => {
+  afterEach(() => {
+    mockMentionDetector.hasBotInfo.mockReturnValue(true);
+    mockMentionDetector.fetchBotInfo.mockResolvedValue(undefined);
+  });
+
+  function registeredReadyHandler(): (attempt: number) => void {
+    const connection = vi.mocked(WsConnectionManager).mock.results.at(-1)?.value;
+    const handler = connection.on.mock.calls.find(([event]: [string]) => event === 'reconnected')?.[1];
+    expect(handler).toBeTypeOf('function');
+    return handler;
+  }
+
+  it('re-fetches bot/v3/info in the same process when startup left no identity', async () => {
+    // Startup DNS failure: the one lookup doStart makes comes back empty.
+    let hasIdentity = false;
+    mockMentionDetector.hasBotInfo.mockImplementation(() => hasIdentity);
+    mockMentionDetector.fetchBotInfo.mockImplementation(() => Promise.resolve(undefined));
+    const lookupsBeforeStart = mockMentionDetector.fetchBotInfo.mock.calls.length;
+    const channel = new FeishuChannel({ appId: 'test-app', appSecret: 'test-secret' });
+    await channel.start();
+    try {
+      expect(mockMentionDetector.fetchBotInfo.mock.calls.length).toBe(lookupsBeforeStart + 1);
+      expect(mockMentionDetector.hasBotInfo()).toBe(false);
+
+      // DNS is back and the WebSocket handshake completes → identity must load without a restart.
+      mockMentionDetector.fetchBotInfo.mockImplementation(() => {
+        hasIdentity = true;
+        return Promise.resolve(undefined);
+      });
+      registeredReadyHandler()(0);
+      await vi.waitFor(() => expect(mockMentionDetector.hasBotInfo()).toBe(true));
+      expect(mockMentionDetector.fetchBotInfo.mock.calls.length).toBe(lookupsBeforeStart + 2);
+    } finally { await channel.stop(); }
+  });
+
+  it('leaves bot/v3/info alone on reconnect when the identity is already loaded', async () => {
+    const channel = new FeishuChannel({ appId: 'test-app', appSecret: 'test-secret' });
+    await channel.start();
+    try {
+      const lookupsAfterStart = mockMentionDetector.fetchBotInfo.mock.calls.length;
+      registeredReadyHandler()(1);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(mockMentionDetector.fetchBotInfo.mock.calls.length).toBe(lookupsAfterStart);
+    } finally { await channel.stop(); }
   });
 });

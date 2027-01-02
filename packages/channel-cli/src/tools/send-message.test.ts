@@ -58,6 +58,58 @@ describe('send_text', () => {
     vi.mocked(isChannelApiAvailable).mockResolvedValue(true);
   });
 
+  // Issue #5782: the tool passes the facade's machine-readable delivery
+  // conclusion through, so the CLI can tell "proven not sent" from "no
+  // verifiable receipt" — and never retries a send on its own.
+  describe('delivery status (Issue #5782)', () => {
+    it('marks the failed availability probe as not sent without sending', async () => {
+      vi.mocked(isChannelApiAvailable).mockResolvedValue(false);
+
+      const result = await send_text({ text: 'hello', chatId: 'oc_test' });
+
+      expect(result).toMatchObject({ success: false, deliveryStatus: 'not_sent' });
+      expect(mockSendMessage).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['unknown', {
+        success: false,
+        error: 'CHANNEL_API_REQUEST_FAILED: REST sendMessage (invalid JSON response, status 200)',
+        errorType: 'channel_api_request_failed',
+        deliveryStatus: 'unknown',
+      }],
+      ['not_sent', {
+        success: false,
+        error: 'CHANNEL_API_REQUEST_FAILED: REST sendMessage (HTTP 500: No registered channel owns this chat)',
+        errorType: 'channel_api_request_failed',
+        deliveryStatus: 'not_sent',
+      }],
+    ])('propagates %s from the facade', async (deliveryStatus, rest) => {
+      mockSendMessage.mockResolvedValueOnce(rest);
+
+      const result = await send_text({ text: 'hello', chatId: 'oc_test' });
+
+      expect(result).toMatchObject({ success: false, deliveryStatus });
+      expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    });
+
+    it('defaults a facade failure without a conclusion to not_sent', async () => {
+      mockSendMessage.mockResolvedValueOnce({ success: false, error: 'refused', errorType: 'channel_api_unavailable' });
+
+      const result = await send_text({ text: 'hello', chatId: 'oc_test' });
+
+      expect(result).toMatchObject({ success: false, deliveryStatus: 'not_sent' });
+    });
+
+    it('marks an accepted send as sent and keeps the message id', async () => {
+      mockSendMessage.mockResolvedValueOnce({ success: true, messageId: 'om_1' });
+
+      const result = await send_text({ text: 'hello', chatId: 'oc_test' });
+
+      expect(result).toMatchObject({ success: true, deliveryStatus: 'sent', messageId: 'om_1' });
+    });
+  });
+
   describe('parameter validation', () => {
     it('should return error when text is empty', async () => {
       const result = await send_text({ text: '', chatId: 'oc_test' });

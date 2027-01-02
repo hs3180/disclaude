@@ -243,7 +243,7 @@ export class MessageHandler {
   private issueReport?: FeishuIssueReport;
   private agentConfigCards?: FeishuAgentConfigCards;
   private readonly issueClient?: () => GitHubIssueClient | undefined;
-  /** #4914: preset catalog + selection ports for the native config card. */
+  /** #4914: runtime catalog + selection ports for the native config card. */
   private readonly agentConfigAccess?: () => FeishuAgentConfigAccess | undefined;
   private welcomeService?: WelcomeService;
 
@@ -346,7 +346,7 @@ export class MessageHandler {
     routedMessageId?: (messageId: string) => string;
     /** Issue #5400: resolved GitHub App client supplier for issue reporting. */
     issueClient?: () => GitHubIssueClient | undefined;
-    /** #4914: preset catalog/selection ports; injected by descriptor setup. */
+    /** #4914: runtime catalog/selection ports; injected by descriptor setup. */
     agentConfigAccess?: () => FeishuAgentConfigAccess | undefined;
   }) {
     this.triggerModeManager = options.triggerModeManager;
@@ -1471,11 +1471,14 @@ export class MessageHandler {
         }
 
         // Log the incoming message
+        // Issue #5771: carry the resource name and key into the log line so
+        // `history query` can expose them; history-query.ts parses this form.
+        const receivedLog = `[${message_type} received]${fileName ? ` name=<${fileName}>` : ''}${fileKey ? ` key=<${fileKey}>` : ''}${localPath ? ` → ${localPath}` : ''}`;
         await messageLogger.logIncomingMessage(
           message_id,
           extractOpenId(sender) || 'unknown',
           this.toRoutedChatId(chat_id),
-          `[${message_type} received]${localPath ? ` → ${localPath}` : ''}`,
+          receivedLog,
           message_type,
           create_time
         );
@@ -1754,7 +1757,7 @@ export class MessageHandler {
           await this.callbacks.sendMessage({
             chatId: chat_id,
             type: 'text',
-            text: '当前操作未注册或暂时不可用，请让 agent 确认鉴权操作名称。',
+            text: '当前操作未注册或暂时不可用，请让 agent 确认私密输入操作名称。',
           });
         }
         return;
@@ -1963,7 +1966,7 @@ export class MessageHandler {
       return;
     }
     // #4914: /agent config cards are presenter-only workflows over the same
-    // preset selection service; they never enter the agent turn path. Must be
+    // runtime selection service; they never enter the agent turn path. Must be
     // matched before the private-input form fallback (form_value payloads).
     if (FeishuAgentConfigCards.isCallback(rawData)) {
       void this.agentConfigCards?.submit(rawData).catch(() => logger.warn('Agent config card callback could not be handled'));
