@@ -853,6 +853,47 @@ echo '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"t
     provider.dispose();
   });
 
+  it('consumes a standalone browser completion marker instead of publishing it as commentary (#5796)', async () => {
+    const { provider } = providerFixture(`
+read initialize; echo '{"id":1,"result":{}}'
+read initialized
+read thread; echo '{"id":2,"result":{"thread":{"id":"thread-1"}}}'
+read start; echo '{"id":3,"result":{"turn":{"id":"turn-1"}}}'
+echo '{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"id":"p-1","type":"agentMessage","text":"Opening the sample page","phase":"commentary"}}}'
+printf '%s\\n' '{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"id":"browser-1","type":"agentMessage","text":"::browser-complete{title=\\"Checked sample page\\"}","phase":"commentary"}}}'
+printf '%s\\n' '{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"id":"p-2","type":"agentMessage","text":"The tool emits \`::browser-complete{title=\\"Checked sample page\\"}\` when it finishes.","phase":"commentary"}}}'
+echo '{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"id":"p-3","type":"agentMessage","text":"Still waiting","phase":"commentary"}}}'
+echo '{"method":"item/completed","params":{"threadId":"thread-1","turnId":"turn-1","item":{"id":"item-1","type":"agentMessage","text":"hello","phase":"final_answer"}}}'
+echo '{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"turn-1","status":"completed"}}}'
+`);
+    const result = provider.queryStream((async function* () {
+      yield { role: 'user', content: 'check the page' } as UserInput;
+    })(), {
+      sessionKey: 'chat-5796',
+      cwd: '/tmp/project',
+      model: 'gpt-5.6',
+      permissionMode: 'default',
+      settingSources: [],
+    } as AgentQueryOptions);
+    const messages: AgentMessage[] = [];
+    for await (const message of result.iterator) {messages.push(message);}
+    const progress = messages
+      .filter(message => message.type === 'text' && message.metadata?.phase === 'commentary')
+      .map(message => message.content);
+    // Ordinary progress keeps its order and the quoted example stays intact;
+    // the standalone control directive never reaches the progress channel.
+    expect(progress).toEqual([
+      'Opening the sample page',
+      'The tool emits `::browser-complete{title="Checked sample page"}` when it finishes.',
+      'Still waiting',
+    ]);
+    expect(messages.some(message => message.content === '::browser-complete{title="Checked sample page"}')).toBe(false);
+    const finals = messages.filter(message => message.type === 'text' && message.metadata?.phase === 'final_answer');
+    expect(finals).toEqual([expect.objectContaining({ content: 'hello' })]);
+    expect(messages.filter(message => message.type === 'error')).toEqual([]);
+    provider.dispose();
+  });
+
   it('waits for cancellation completion before an immediate same-thread follow-up', async () => {
     const { provider } = providerFixture(`
 if [ -f "$CODEX_HOME/first-finished" ]; then

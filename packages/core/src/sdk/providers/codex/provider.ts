@@ -79,6 +79,7 @@ import { CodexSessionGovernor, type SessionRegistration } from './session-govern
 import { CodexWeeklyQuotaLedger, type CodexWeeklyQuotaConfig } from './weekly-quota.js';
 import { reserveLlmSession } from '../../llm-session-limit.js';
 import { CodexAppServerLifecycle, CodexNoActiveTurnError } from './app-server-lifecycle.js';
+import { isStandaloneBrowserControlMarker } from './browser-control.js';
 import { LiveInputRejectedError } from '../../live-input.js';
 import {
   CodexAppServerRequestTimeoutError,
@@ -1809,16 +1810,26 @@ export class CodexAgentProvider implements IAgentSDKProvider {
           metadata: { messageId: event.item.id, toolName: 'commandExecution' },
         });
       } else if (method === 'item/completed' && event.item?.type === 'agentMessage' && event.item.text && !event.agentInputHandled) {
-        push({
-          type: 'text',
-          content: event.item.text,
-          role: 'assistant',
-          metadata: {
-            messageId: event.item.id,
-            ...(event.item.phase === 'commentary' || event.item.phase === 'final_answer'
-              ? { phase: event.item.phase } : {}),
-          },
-        });
+        // #5796: the browser tool closes an activity with a standalone
+        // `::browser-complete{…}` directive — a control for the browser UI,
+        // not prose. Adapted as public commentary it reached chat verbatim as
+        // an unreadable control string. Consume it here (the browser UI keeps
+        // its own handling); a final answer is never dropped, and text that
+        // merely quotes the format is not a standalone directive.
+        if (event.item.phase !== 'final_answer' && isStandaloneBrowserControlMarker(event.item.text)) {
+          logger.debug({ sessionKey, threadId, itemId: event.item.id, content: event.item.text }, 'Codex browser control marker consumed');
+        } else {
+          push({
+            type: 'text',
+            content: event.item.text,
+            role: 'assistant',
+            metadata: {
+              messageId: event.item.id,
+              ...(event.item.phase === 'commentary' || event.item.phase === 'final_answer'
+                ? { phase: event.item.phase } : {}),
+            },
+          });
+        }
       } else if (method === 'item/completed' && event.item?.type === 'commandExecution') {
         push({
           type: 'tool_result',
