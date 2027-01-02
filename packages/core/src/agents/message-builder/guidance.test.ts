@@ -209,6 +209,9 @@ describe('buildChannelCliHelpGuidance', () => {
     expect(CHANNEL_CLI_HELP).toContain('send_file');
     expect(CHANNEL_CLI_HELP).toContain('send_card');
     expect(CHANNEL_CLI_HELP).toContain('send_interactive');
+    // Issue #5792: send_file states the base for relative paths (workspace root, not cwd).
+    expect(CHANNEL_CLI_HELP).toMatch(/^\s*send_file\s+Send a file: --file <path> \(relative paths are workspace-root based, not cwd\)/m);
+    expect(getChannelCliCommandHelp('send_file')).toContain('A relative path resolves against the configured workspace root, NOT the process working directory');
     // `push` is the agent-facing spelling; `push_to_agent` is the internal
     // canonical name and must not leak into user-facing help.
     expect(CHANNEL_CLI_HELP).toMatch(/^\s*push\s+Push an instruction/m);

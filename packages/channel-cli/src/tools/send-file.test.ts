@@ -101,6 +101,53 @@ describe('send_file', () => {
     });
   });
 
+  // Issue #5792: a local miss must name the path actually probed and the base
+  // it was resolved against (workspace root, not cwd) so the agent stops
+  // concluding "file does not exist"; classification stays ENOENT, no upload.
+  describe('local file not found (Issue #5792)', () => {
+    const enoent = (probed: string) => Object.assign(new Error(`ENOENT: no such file or directory, stat '${probed}'`), { code: 'ENOENT' });
+
+    it('names the probed path and the workspace-root base for a relative --file, with no upload', async () => {
+      vi.mocked(fs.stat).mockRejectedValue(enoent('/workspace/output/report.png'));
+      const result = await send_file({ filePath: 'output/report.png', chatId: 'oc_test' });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('ENOENT');
+      expect(result.error).toContain("'/workspace/output/report.png'");
+      expect(result.error).toContain('workspace root (/workspace)');
+      expect(result.error).toContain('NOT the current working directory');
+      expect(result.error).not.toContain('cwd included');
+      expect(result.message).toContain('workspace root (/workspace)');
+      expect(mockChannelApiClient.uploadFile).not.toHaveBeenCalled();
+      expect(mockUploadFile).not.toHaveBeenCalled();
+    });
+
+    it('keeps an absolute --file as-is and says so instead of pointing at the workspace root', async () => {
+      vi.mocked(fs.stat).mockRejectedValue(enoent('/abs/missing.png'));
+      const result = await send_file({ filePath: '/abs/missing.png', chatId: 'oc_test' });
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("'/abs/missing.png'");
+      expect(result.error).toContain('--file is absolute and was used as-is');
+      expect(result.error).not.toContain('NOT the current working directory');
+      expect(mockChannelApiClient.uploadFile).not.toHaveBeenCalled();
+    });
+
+    it('explains the base for a message-only ENOENT without a code too', async () => {
+      vi.mocked(fs.stat).mockRejectedValue(new Error('ENOENT: no such file'));
+      const result = await send_file({ filePath: 'a/b.txt', chatId: 'oc_test' });
+      expect(result.error).toContain('ENOENT');
+      expect(result.error).toContain("'/workspace/a/b.txt'");
+      expect(result.error).toContain('workspace root (/workspace)');
+    });
+
+    it('leaves other stat errors untouched', async () => {
+      vi.mocked(fs.stat).mockRejectedValue(Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }));
+      const result = await send_file({ filePath: 'secret.txt', chatId: 'oc_test' });
+      expect(result.success).toBe(false);
+      expect(result.error).toBe('EACCES: permission denied');
+      expect(result.error).not.toContain('workspace root');
+    });
+  });
+
   describe('REST API availability', () => {
     it('should return error when REST API is unavailable', async () => {
       vi.mocked(isChannelApiAvailable).mockResolvedValue(false);

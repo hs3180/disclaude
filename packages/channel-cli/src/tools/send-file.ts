@@ -14,6 +14,26 @@ import { isChannelApiAvailable, getChannelApiClient, buildChannelApiFallbackHint
 import { resolveDeliveryPosition } from './delivery-position.js';
 import type { SendFileResult } from './types.js';
 
+/** Issue #5792: fs ENOENT carries `code`; a message-only "ENOENT: …" is classified the same. */
+function isLocalNotFound(error: unknown): boolean {
+  if (!error || typeof error !== 'object') { return false; }
+  const { code, message } = error as NodeJS.ErrnoException;
+  return code === 'ENOENT' || (typeof message === 'string' && message.startsWith('ENOENT'));
+}
+
+/**
+ * Issue #5792: keep the ENOENT classification, but name the path actually
+ * probed and the base it was resolved against, so the caller can self-correct
+ * instead of concluding the file does not exist. A relative --file is
+ * workspace-root based, never cwd based; nothing is searched or retried.
+ */
+function localFileNotFoundMessage(filePath: string, resolvedPath: string, workspaceDir: string): string {
+  const base = path.isAbsolute(filePath)
+    ? `--file is absolute and was used as-is; no other directory (cwd included) is searched. Check the path, or pass one relative to the workspace root (${workspaceDir}).`
+    : `a relative --file resolves against the configured workspace root (${workspaceDir}), NOT the current working directory, and no other directory is searched. Pass an absolute path, or a path relative to that workspace root.`;
+  return `ENOENT: no such file or directory, stat '${resolvedPath}' — ${base}`;
+}
+
 const logger = createLogger('SendFile');
 
 /**
@@ -64,7 +84,14 @@ export async function send_file(params: {
 
     logger.debug({ filePath, resolvedPath, chatId, hasParent: !!parentMessageId }, 'send_file called');
 
-    const stats = await fs.stat(resolvedPath);
+    let stats: Awaited<ReturnType<typeof fs.stat>>;
+    try {
+      stats = await fs.stat(resolvedPath);
+    } catch (statError) {
+      // Issue #5792: local miss → actionable diagnostic; other stat errors pass through.
+      if (isLocalNotFound(statError)) { throw new Error(localFileNotFoundMessage(filePath, resolvedPath, workspaceDir)); }
+      throw statError;
+    }
     if (!stats.isFile()) { throw new Error(`Path is not a file: ${filePath}`); }
 
     // Issue #1035: Try REST API first if available
