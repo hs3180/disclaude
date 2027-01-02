@@ -1,5 +1,5 @@
 diff --git a/execution_stack.py b/execution_stack.py
-index b9d89795b..6d1dba83d 100644
+index b9d89795b..72b1ff4bd 100644
 --- a/execution_stack.py
 +++ b/execution_stack.py
 @@ -5,6 +5,7 @@
@@ -10,7 +10,7 @@ index b9d89795b..6d1dba83d 100644
  import inspect
  import json
  import threading
-@@ -12,6 +13,8 @@ import typing as t
+@@ -12,14 +13,19 @@ import typing as t
  import uuid
  from dataclasses import asdict
  
@@ -19,7 +19,10 @@ index b9d89795b..6d1dba83d 100644
  import jupyter_server
  import jupyter_server.services
  import jupyter_server.services.kernels
-@@ -20,6 +23,7 @@ import jupyter_server.services.kernels.kernelmanager
+ import jupyter_server.services.kernels.kernelmanager
++import zmq
++from jupyter_client.asynchronous import AsyncKernelClient
+ 
  from jupyter_server_nbmodel.actions import kernel_worker
  from jupyter_server_nbmodel.log import get_logger
  from jupyter_server_nbmodel.models import PendingInput
@@ -27,7 +30,7 @@ index b9d89795b..6d1dba83d 100644
  
  if t.TYPE_CHECKING:
      try:
-@@ -58,16 +62,24 @@ class ExecutionStack:
+@@ -58,16 +64,24 @@ class ExecutionStack:
  
      It is keeping track of the execution requests.
  
@@ -53,7 +56,18 @@ index b9d89795b..6d1dba83d 100644
          # Store execution results per kernelID per execution request ID
          self.__execution_results: dict[str, dict[str, t.Any]] = {}
          # Keep request metadata until its result is consumed so every response
-@@ -83,6 +95,53 @@ class ExecutionStack:
+@@ -75,6 +89,10 @@ class ExecutionStack:
+         self.__execution_metadata: dict[str, dict[str, dict | None]] = {}
+         # Cache kernel clients
+         self.__kernel_clients: dict[str, t.Any] = {}
++        # One ZMQ context for every local client. A client that owns its
++        # context keeps an I/O and a reaper thread until that context is
++        # destroyed, which stop_channels() does not do.
++        self.__zmq_context: zmq.Context | None = None
+         # Connection information for kernels hosted by a remote Jupyter server.
+         self.__remote_servers: dict[str, dict[str, str | None]] = {}
+         # Store pending input per kernel ID
+@@ -83,6 +101,53 @@ class ExecutionStack:
          self.__tasks: dict[str, asyncio.Queue] = {}
          # Execution request queue worker per kernel ID
          self.__workers: dict[str, asyncio.Task] = {}
@@ -107,7 +121,7 @@ index b9d89795b..6d1dba83d 100644
  
      def __del__(self):
          if (
-@@ -94,7 +153,6 @@ class ExecutionStack:
+@@ -94,15 +159,48 @@ class ExecutionStack:
              get_logger().warning(
                  "Deleting active ExecutionStack. Be sure to call `await ExecutionStack.dispose()`."
              )
@@ -115,7 +129,50 @@ index b9d89795b..6d1dba83d 100644
  
      def _get_local_client(self, kernel_id: str) -> t.Any:
          """Get or create a client managed by the local Jupyter server."""
-@@ -157,6 +215,8 @@ class ExecutionStack:
+         if kernel_id not in self.__kernel_clients:
+             km = self.__manager.get_kernel(kernel_id)
+-            self.__kernel_clients[kernel_id] = km.client()
++            client = km.client()
++            # Set before the first channel creates a socket, so the client
++            # never builds a private context and never owns one to destroy.
++            # The class must match the client: AsyncKernelClient refuses a
++            # plain zmq.Context.
++            if self.__zmq_context is None:
++                context_class = zmq.asyncio.Context if isinstance(client, AsyncKernelClient) else zmq.Context
++                self.__zmq_context = context_class()
++            client.context = self.__zmq_context
++            self.__kernel_clients[kernel_id] = client
+         return self.__kernel_clients[kernel_id]
+ 
++    def _release_gone_kernels(self) -> None:
++        """Drop the client, idle worker and queue of kernels the server no longer has.
++
++        Nothing in the kernel lifecycle calls back into the stack, so a kernel
++        shut down through the regular API kept its client cached for the life
++        of the server. Results and their metadata stay queryable until they
++        expire; a request still in flight on a vanished kernel is left alone.
++        """
++        for kernel_id in list(self.__kernel_clients):
++            if kernel_id in self.__remote_servers or kernel_id in self.__manager:
++                continue
++            worker = self.__workers.get(kernel_id)
++            if worker is not None and not worker.done():
++                control = self.__controls.get(kernel_id)
++                if control is not None and control.phase not in ("idle", "quarantined"):
++                    continue
++                worker.cancel()
++            self.__workers.pop(kernel_id, None)
++            self.__tasks.pop(kernel_id, None)
++            client = self.__kernel_clients.pop(kernel_id)
++            client.stop_channels()
++            if getattr(client, "_created_context", False) and getattr(client, "context", None):
++                client.context.destroy(linger=0)
++            get_logger().info("Released execution resources of gone kernel %s.", kernel_id)
++
+     async def _get_client(self, kernel_id: str) -> t.Any:
+         """Get the cached kernel client for ``kernel_id``.
+ 
+@@ -157,6 +255,8 @@ class ExecutionStack:
              self.__tasks[kernel_id],
              self.__execution_results[kernel_id],
              self.__pending_inputs[kernel_id],
@@ -124,7 +181,7 @@ index b9d89795b..6d1dba83d 100644
          )
  
      async def dispose(self) -> None:
-@@ -168,7 +228,7 @@ class ExecutionStack:
+@@ -168,7 +268,7 @@ class ExecutionStack:
              if input_.is_pending():
                  await self.send_input(kernel_id, "")
          self.__pending_inputs.clear()
@@ -133,8 +190,13 @@ index b9d89795b..6d1dba83d 100644
          self.__workers.clear()
  
          await asyncio.wait_for(
-@@ -185,6 +245,8 @@ class ExecutionStack:
+@@ -183,8 +283,13 @@ class ExecutionStack:
+             if getattr(client, "_created_context", False) and client.context:
+                 client.context.destroy(linger=0)
          self.__kernel_clients.clear()
++        if self.__zmq_context is not None:
++            self.__zmq_context.destroy(linger=0)
++            self.__zmq_context = None
          self.__remote_servers.clear()
          self.__execution_metadata.clear()
 +        self.__execution_results.clear()
@@ -142,7 +204,7 @@ index b9d89795b..6d1dba83d 100644
          get_logger().debug("ExecutionStack has been disposed.")
  
      async def cancel(self, kernel_id: str, timeout: float | None = None) -> None:
-@@ -247,28 +309,20 @@ class ExecutionStack:
+@@ -247,28 +352,20 @@ class ExecutionStack:
              NotImplementedError: for a kernel hosted by a remote Jupyter server
                  whose client cannot be interrupted from here.
          """
@@ -180,7 +242,7 @@ index b9d89795b..6d1dba83d 100644
  
      async def send_input(self, kernel_id: str, value: str) -> None:
          """Send input ``value`` to the kernel ``kernel_id``.
-@@ -318,6 +372,10 @@ class ExecutionStack:
+@@ -318,6 +415,10 @@ class ExecutionStack:
              ValueError: If the request ``uid`` does not exists.
          """
          kernel_results = self.__execution_results.get(kernel_id, {})
@@ -191,7 +253,7 @@ index b9d89795b..6d1dba83d 100644
          if uid not in kernel_results:
              raise ValueError(f"Execution request {uid} for kernel {kernel_id} does not exists.")
  
-@@ -327,6 +385,11 @@ class ExecutionStack:
+@@ -327,6 +428,11 @@ class ExecutionStack:
              "kernel_id": kernel_id,
              "request_url": f"/api/kernels/{kernel_id}/requests/{uid}",
              "cell_id": metadata.get("cell_id") if isinstance(metadata, dict) else None,
@@ -203,7 +265,7 @@ index b9d89795b..6d1dba83d 100644
              "document_path": (
                  metadata.get("document_path") if isinstance(metadata, dict) else None
              ),
-@@ -352,6 +415,7 @@ class ExecutionStack:
+@@ -352,6 +458,7 @@ class ExecutionStack:
                  **request_context,
                  "pending": True,
                  "request_status": "queued",
@@ -211,7 +273,7 @@ index b9d89795b..6d1dba83d 100644
                  "outputs": "[]",
              }
          elif isinstance(result, dict) and result.get("pending") is True:
-@@ -361,12 +425,12 @@ class ExecutionStack:
+@@ -361,12 +468,12 @@ class ExecutionStack:
                  **request_context,
                  "pending": True,
                  "request_status": "running",
@@ -227,7 +289,7 @@ index b9d89795b..6d1dba83d 100644
                  **request_context,
                  "pending": False,
                  "request_status": "complete",
-@@ -375,6 +439,7 @@ class ExecutionStack:
+@@ -375,6 +482,7 @@ class ExecutionStack:
      def pending(self, kernel_id: str) -> list[dict[str, t.Any]]:
          """Describe active requests without consuming their final results."""
          requests: list[dict[str, t.Any]] = []
@@ -235,7 +297,7 @@ index b9d89795b..6d1dba83d 100644
          for uid, result in self.__execution_results.get(kernel_id, {}).items():
              metadata = self.__execution_metadata.get(kernel_id, {}).get(uid)
              context = {
-@@ -382,19 +447,23 @@ class ExecutionStack:
+@@ -382,19 +490,23 @@ class ExecutionStack:
                  "kernel_id": kernel_id,
                  "request_url": f"/api/kernels/{kernel_id}/requests/{uid}",
                  "cell_id": metadata.get("cell_id") if isinstance(metadata, dict) else None,
@@ -261,10 +323,11 @@ index b9d89795b..6d1dba83d 100644
                      }
                  )
          return requests
-@@ -417,13 +486,25 @@ class ExecutionStack:
+@@ -417,13 +529,26 @@ class ExecutionStack:
          Returns:
              Request identifier
          """
++        self._release_gone_kernels()
 +        control = self.__controls.get(kernel_id)
 +        if control is not None and control.quarantined:
 +            raise TargetChanged("Kernel readiness unverified; dispatch refused for this kernel")
@@ -288,7 +351,7 @@ index b9d89795b..6d1dba83d 100644
          if kernel_id not in self.__execution_metadata:
              self.__execution_metadata[kernel_id] = {}
          # Make the stack aware a request `uid` exists.
-@@ -433,9 +514,11 @@ class ExecutionStack:
+@@ -433,9 +558,11 @@ class ExecutionStack:
              self.__pending_inputs[kernel_id] = PendingInput()
          if kernel_id not in self.__tasks:
              self.__tasks[kernel_id] = asyncio.Queue()

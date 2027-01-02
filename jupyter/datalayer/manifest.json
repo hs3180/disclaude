@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "revision": "0.6.3-nbmodel-repair-2",
+  "revision": "0.6.3-nbmodel-repair-3",
   "nbmodelVersion": "0.2.9",
   "frontendVersion": "0.2.8",
   "source": "Configured upstream installation captured 2026-10-06; original failures retained separately",
@@ -19,7 +19,7 @@
       "target": "execution_stack.py",
       "patch": "patches/execution_stack.patch",
       "originalSha256": "a4539dde1335c2655397790f48de4c375a09cd39529e9af45dad84e6c8af9e5e",
-      "patchedSha256": "629d77cb016098baeca4045da51dc49d93622bfb75270f335a2333471d89a88b"
+      "patchedSha256": "c5e81640c736853af6661933e850ea3729380d0682722c8a968cf93b0b05082e"
     },
     {
       "area": "python",
